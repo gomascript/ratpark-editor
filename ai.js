@@ -44,6 +44,11 @@ let aiSel = null;        // 最後に選択された範囲 { fi, start, end, tex
 let aiIsOpen = false, aiRunning = 0, aiCardSeq = 0;
 let aiPfState = null;    // 校正状態 { folder, hist, histP }
 let aiPfTimer = null;
+let aiTab = "fix";       // 開いているタブ（fix：文章を直す／proof：校正／gen：生成）
+let aiFixMode = "para";  // 文章の直し方（para：言い換え／voice：セリフに／free：指示する）
+let aiMoreOpen = false;  // 下の接続状態を広げているか
+let aiJumped = null;     // 「◯行目を見る」で選んだ位置。戻ってきたときに、同じ結果を出すために使う
+const aiShown = { fix: null, proof: null, gen: null };   // タブごとに、表示中の結果（なければ依頼の画面）
 
 const aiModel = () => (AI_MODELS[settings.aiFastModel] ? settings.aiFastModel : AI_DEFAULT_MODEL);
 class AiFail extends Error { constructor(msg, code) { super(msg); this.code = code; } }
@@ -243,34 +248,13 @@ function aiJumpLine(fi, line) {
   let pos = 0;
   for (let i = 0; i < Math.min(line - 1, lines.length); i++) pos += lines[i].length + 1;
   const end = pos + (lines[line - 1] || "").length;
+  aiJumped = { fi, start: pos, end };
   if (!window.matchMedia("(min-width: 900px)").matches) aiClose();
   ed.focus();
   ed.setSelectionRange(pos, end);
   // 選択した行が見える位置までスクロールする
   const lh = parseFloat(getComputedStyle(ed).lineHeight) || 30;
   ed.scrollTop = Math.max(0, ed.value.slice(0, pos).split("\n").length * lh - ed.clientHeight / 3);
-}
-
-/* ---------- 差分表示 ---------- */
-function aiDiff(a, b) {
-  const A = [...a], B = [...b];
-  if (!A.length || !B.length || A.length * B.length > 360000) {
-    return (A.length ? `<del class="d">${esc(a)}</del>` : "") + (B.length ? `<ins class="d">${esc(b)}</ins>` : "");
-  }
-  const n = A.length, m = B.length;
-  const dp = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1));
-  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) dp[i][j] = A[i] === B[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
-  const ops = [];
-  const push = (t, ch) => { const l = ops[ops.length - 1]; if (l && l.t === t) l.s += ch; else ops.push({ t, s: ch }); };
-  let i = 0, j = 0;
-  while (i < n && j < m) {
-    if (A[i] === B[j]) { push("=", A[i]); i++; j++; }
-    else if (dp[i + 1][j] >= dp[i][j + 1]) push("-", A[i++]);
-    else push("+", B[j++]);
-  }
-  while (i < n) push("-", A[i++]);
-  while (j < m) push("+", B[j++]);
-  return ops.map((o) => o.t === "=" ? esc(o.s) : o.t === "-" ? `<del class="d">${esc(o.s)}</del>` : `<ins class="d">${esc(o.s)}</ins>`).join("");
 }
 
 /* ---------- パネル ---------- */
@@ -283,40 +267,47 @@ function aiInit() {
   panel.innerHTML = `
     <header class="ai-head">
       <span class="ai-mark">${icon("i-spark")}</span>
-      <div class="ai-title">AI執筆補助<small id="aiModelName"></small></div>
+      <div class="ai-title">AI執筆補助</div>
       <button class="icon-btn" id="aiClose" aria-label="閉じる">${icon("i-x")}</button>
     </header>
+    <nav class="ai-tabs" id="aiTabs" role="tablist">
+      <button role="tab" data-tab="fix">文章を直す</button><button role="tab" data-tab="proof">校正</button><button role="tab" data-tab="gen">生成</button>
+    </nav>
+    <div class="ai-back" id="aiBack" hidden>
+      <button data-back>${icon("i-back")}戻る</button><b id="aiBackT"></b><button class="del" data-del>消す</button>
+    </div>
     <div class="ai-body" id="aiBody">
-      <div id="aiNotice"></div>
-      <section class="ai-sec">
-        <h3>選択した文章</h3>
-        <div class="ai-sel none" id="aiSelView">本文の一部を選択すると、ここから言い換えや直しを頼めます。</div>
-        <div class="ai-acts">
-          <button class="ai-act" data-act="para">${icon("i-spark")}言い換え案</button>
-          <button class="ai-act" data-act="voice">${icon("i-user")}セリフに直す</button>
-          <select class="ai-char" id="aiChar" aria-label="キャラクター"></select>
+      <section class="ai-form" data-form="fix">
+        <div class="ai-sel none" id="aiSelView"></div>
+        <div id="aiFixCtl" class="ai-ctl">
+          <div class="seg ai-seg" id="aiFixSeg">
+            <button data-mode="para">言い換え</button><button data-mode="voice">セリフに</button><button data-mode="free">指示する</button>
+          </div>
+          <p class="ai-help" data-for="para">意味を変えずに、言い回しの違う案を4つ出します。</p>
+          <label class="ai-field" data-for="voice"><span>だれのセリフにするか</span><select class="ai-char" id="aiChar"></select></label>
+          <label class="ai-field" data-for="free"><span>どう直すか</span><textarea class="ai-note" id="aiFree" rows="3" placeholder="例：もっと短く／怒りをこらえている感じに"></textarea></label>
+          <button class="btn btn-primary ai-go" data-act="fix">${icon("i-spark")}案を出す</button>
+          <p class="ai-help">案を見て選ぶまで、本文は変わりません。</p>
         </div>
-        <div class="ai-free">
-          <textarea id="aiFree" rows="2" placeholder="自由に指示（例：もっと短く／溝渕に詰められて焦る感じに）"></textarea>
-          <button class="ai-act" data-act="free">${icon("i-send")}直す</button>
-        </div>
+        <div class="ai-recent" data-recent="fix"></div>
       </section>
-      <section class="ai-sec">
-        <h3>この話全体</h3>
+      <section class="ai-form" data-form="proof">
         <div id="aiPf"></div>
-        <div class="ai-whole">
-          <button class="ai-act" data-act="proofread">${icon("i-check")}<span class="t">script を校正スキルで校正<small>直す箇所を1件ずつ確かめて反映</small></span></button>
-          <button class="ai-act" data-act="plot2script">${icon("i-doc")}<span class="t">プロット → スクリプト生成<small>plot.md をもとに script.md を書く</small></span></button>
-          <button class="ai-act" data-act="script2plot">${icon("i-doc")}<span class="t">スクリプト → プロット生成<small>script.md から plot.md を起こす</small></span></button>
-        </div>
-        <textarea class="ai-note" id="aiWholeNote" rows="2" placeholder="追加の指示（任意。生成・校正の両方に使います）"></textarea>
+        <label class="ai-field"><span>追加の指示（任意）</span><textarea class="ai-note" id="aiPfNote" rows="2" placeholder="例：口調のゆれを重点的に"></textarea></label>
+        <button class="btn btn-primary ai-go" data-act="proofread">${icon("i-check")}script.md を校正する</button>
+        <p class="ai-help">直す箇所を一覧で出します。選んだものだけが本文に入ります。</p>
+        <div class="ai-recent" data-recent="proof"></div>
       </section>
-      <section class="ai-sec" id="aiResSec" hidden>
-        <h3>結果<button class="ai-clear" id="aiClearRes">すべて消す</button></h3>
-        <div class="ai-results" id="aiResults"></div>
+      <section class="ai-form" data-form="gen">
+        <label class="ai-field"><span>追加の指示（任意）</span><textarea class="ai-note" id="aiGenNote" rows="2" placeholder="例：全体で2000字くらいに"></textarea></label>
+        <button class="ai-act" data-act="plot2script">${icon("i-doc")}<span class="t">プロット → スクリプト<small>plot.md をもとに script.md を書く</small></span>${icon("i-chev")}</button>
+        <button class="ai-act" data-act="script2plot">${icon("i-doc")}<span class="t">スクリプト → プロット<small>script.md から plot.md を起こす</small></span>${icon("i-chev")}</button>
+        <p class="ai-help">できた文章を見てから、置き換えるか末尾に足すかを選べます。</p>
+        <div class="ai-recent" data-recent="gen"></div>
       </section>
-      <p class="hint">結果はすぐには本文に入りません。内容を見て「反映」を押したものだけが入ります。反映したあとも、エディタの「元に戻す」で戻せます。</p>
-    </div>`;
+      <div id="aiResults"></div>
+    </div>
+    <footer id="aiNotice"></footer>`;
   document.body.appendChild(panel);
   const scrim = document.createElement("div");
   scrim.className = "ai-scrim";
@@ -327,10 +318,19 @@ function aiInit() {
 
   $("#aiClose").onclick = aiClose;
   $("#aiBtn").onclick = () => (aiIsOpen ? aiClose() : aiOpen());
-  $("#aiClearRes").onclick = () => aiClearCards("user");
+  $("#aiTabs").onclick = (e) => {
+    const b = e.target.closest("[data-tab]");
+    if (!b) return;
+    const t = b.dataset.tab, fresh = [...$("#aiResults").children].find((c) => c._tab === t && c._unseen);
+    if (fresh) aiShown[t] = fresh;   // まだ見ていない結果があれば、それを開く
+    aiGo(t);
+  };
+  $("#aiFixSeg").onclick = (e) => { const b = e.target.closest("[data-mode]"); if (b) aiSetFixMode(b.dataset.mode, true); };
+  $("#aiBack [data-back]").onclick = () => { aiShown[aiTab] = null; aiGo(aiTab); };
+  $("#aiBack [data-del]").onclick = () => aiCardDel(aiShown[aiTab]);
   panel.addEventListener("click", (e) => {
     const b = e.target.closest("[data-act]");
-    if (b) aiAction(b.dataset.act);
+    if (b) aiAction(b.dataset.act === "fix" ? aiFixMode : b.dataset.act);
   });
 
   // 選択中に出る AI のボタン（入力補助の上）
@@ -342,27 +342,57 @@ function aiInit() {
     const b = e.target.closest("[data-sel]");
     if (!b) return;
     aiCaptureSel();
-    aiOpen();
-    if (b.dataset.sel === "free") { setTimeout(() => $("#aiFree").focus(), 60); return; }
-    aiAction(b.dataset.sel);
+    aiShown.fix = null;
+    aiOpen("fix");
+    aiSetFixMode(b.dataset.sel, b.dataset.sel === "free");
+    if (b.dataset.sel !== "free") aiAction(b.dataset.sel);
   });
   document.addEventListener("selectionchange", aiOnSelChange);
   ed.addEventListener("input", () => { aiSelbarUpdate(); if (aiIsOpen) aiPfSchedule(); });
 }
 
-function aiOpen() {
+function aiOpen(tab) {
   if (folder === null) return;
   aiIsOpen = true;
   aiCaptureSel();
+  const j = aiJumped, unseen = [...$("#aiResults").children].find((c) => c._unseen);
+  // 文章を選んで開いたら「文章を直す」を出す。その文章の結果がすでにあれば、それを出す
+  if (aiSel && !tab && j && j.fi === aiSel.fi && j.start === aiSel.start && j.end === aiSel.end) { /* 行を見にいって戻ってきた */ }
+  else if (aiSel) {
+    tab = "fix";
+    const c = aiShown.fix;
+    if (c && c._texts && !c._texts.includes(aiSel.text)) aiShown.fix = null;
+  } else if (unseen) { tab = unseen._tab; aiShown[tab] = unseen; }   // 閉じている間に出た結果
   $("#aiPanel").hidden = false;
   $("#aiScrim").hidden = false;
   document.body.classList.add("ai-open");
   $("#aiBtn").classList.add("on");
   aiRenderNotice();
   aiPcCheck();
+  aiSetFixMode(aiFixMode);
   aiRenderSel();
-  aiFillChars();
   aiPfRender();
+  aiGo(tab || aiTab);
+}
+// タブを切り替える。結果を表示中のタブなら結果を、そうでなければ依頼の画面を出す
+function aiGo(tab) {
+  aiTab = tab;
+  const card = aiShown[tab];
+  if (card && aiIsOpen && card._state !== "busy") card._unseen = false;
+  $("#aiTabs").hidden = !!card;
+  $("#aiBack").hidden = !card;
+  $("#aiBackT").textContent = card ? card._title : "";
+  document.querySelectorAll("#aiTabs [data-tab]").forEach((b) => { b.classList.toggle("on", b.dataset.tab === tab); b.setAttribute("aria-selected", b.dataset.tab === tab); });
+  document.querySelectorAll("#aiPanel [data-form]").forEach((f) => { f.hidden = !!card || f.dataset.form !== tab; });
+  for (const el of $("#aiResults").children) el.hidden = el !== card;
+  $("#aiBody").scrollTop = 0;
+  aiRecent();
+}
+function aiSetFixMode(m, focus) {
+  aiFixMode = m;
+  document.querySelectorAll("#aiFixSeg [data-mode]").forEach((b) => b.classList.toggle("on", b.dataset.mode === m));
+  document.querySelectorAll("#aiFixCtl [data-for]").forEach((x) => { x.hidden = x.dataset.for !== m; });
+  if (focus && m === "free") setTimeout(() => $("#aiFree").focus(), 60);
 }
 function aiClose() {
   aiIsOpen = false;
@@ -371,18 +401,23 @@ function aiClose() {
   document.body.classList.remove("ai-open");
   $("#aiBtn").classList.remove("on");
 }
+// パネルの下に出す接続状態。押すと詳しい説明が開く
 function aiRenderNotice() {
   const r = aiRoute(), st = aiPc.state;
-  $("#aiModelName").textContent = "プロプラン" + (aiKey ? "＋APIキー" : "");
-  const slow = "GitHub で動くため、1回に1〜数分かかります。";
-  const [cls, head, text] = r === "gh" ? ["", "GitHub で動きます", "1回に1〜数分かかります。PC の電源は切れていてもかまいません。"]
-    : st === "on" ? ["on", "PC につながっています", "執筆中は PC を起動したままにし、「RatPark AI係」の画面を閉じないでください。"]
-      : st === "off" ? ["off", "PC につながりません", "PC を起動し、「RatPark AI係」を開いてください。" + (r === "auto" ? "それまでは " + slow : "それまで AI は動きません。")]
-        : ["", st === "checking" ? "PC を確認しています…" : "PC の状態は未確認です", "執筆中は PC を起動し、「RatPark AI係」を開いておいてください。" + (r === "auto" ? "PC が止まっているときは " + slow : "")];
-  $("#aiNotice").innerHTML = `<div class="ai-stat ${cls}"><div class="h"><i></i><b>${head}</b>${r === "gh" ? "" : `<button type="button" data-pc ${st === "checking" ? "disabled" : ""}>再確認</button>`}</div>
-    <p>${text}</p>
-    <p>${aiKey ? "選択した文章の直しは、登録した APIキーで動きます（従量課金）。" : "APIキーは登録しなくても、すべての機能が動きます。"}<a href="${AI_SETUP_URL}" target="_blank" rel="noopener">はじめての設定</a></p>
-    <p class="ai-err" id="aiMiss" hidden></p></div>`;
+  const slow = "PC が止まっているときは GitHub で動くため、1回に1〜数分かかります。";
+  const [cls, head, text] = r === "gh" ? ["on", "GitHub で動きます", "1回に1〜数分かかります"]
+    : st === "on" ? ["on", "PC 接続中", "執筆中は PC を起動したままに"]
+      : st === "off" ? ["off", "PC につながりません", "PC を起動し、「RatPark AI係」を開いてください"]
+        : ["", st === "checking" ? "PC を確認中…" : "PC は未確認", "執筆中は PC を起動したままに"];
+  $("#aiNotice").innerHTML = `<div class="ai-stat ${cls}">
+    <button type="button" class="h" data-more aria-expanded="${aiMoreOpen}"><i></i><span><b>${head}</b>${text}</span>${icon("i-chev")}</button>
+    <p class="ai-err" id="aiMiss" hidden></p>
+    <div class="more" ${aiMoreOpen ? "" : "hidden"}>
+      ${r === "gh" ? "<p>PC の電源は切れていてもかまいません。</p>" : `<p>執筆中は PC を起動し、「RatPark AI係」の画面を開いたままにしてください。${r === "auto" ? slow : "PC が止まっている間は AI は動きません。"}</p>`}
+      <p>${aiKey ? "文章の直しは、登録した APIキーで動きます（従量課金）。校正と生成はプロプランで動きます。" : "APIキーは登録しなくても、すべての機能がプロプランで動きます。"}</p>
+      <div class="lnk">${r === "gh" ? "" : `<button type="button" data-pc ${st === "checking" ? "disabled" : ""}>接続を確認し直す</button>`}<a href="${AI_SETUP_URL}" target="_blank" rel="noopener">はじめての設定</a></div>
+    </div></div>`;
+  $("#aiNotice [data-more]").onclick = () => { aiMoreOpen = !aiMoreOpen; aiRenderNotice(); };
   const b = $("#aiNotice [data-pc]");
   if (b) b.onclick = () => aiPcCheck(true);
   aiSourcesNotice();
@@ -460,12 +495,14 @@ function aiSelbarUpdate() {
 function aiRenderSel() {
   const v = $("#aiSelView");
   const ok = aiSel && files[aiSel.fi] && aiLocate(aiSel.fi, aiSel.start, aiSel.text) !== null;
-  if (!ok) { aiSel = null; v.className = "ai-sel none"; v.textContent = "本文の一部を選択すると、ここから言い換えや直しを頼めます。"; }
-  else {
+  $("#aiFixCtl").hidden = !ok;
+  if (!ok) {
+    aiSel = null; v.className = "ai-sel none";
+    v.innerHTML = `<b>直したい文章を、本文で選んでください</b>選ぶと、言い換え・セリフに直す・指示して直す、の3つを使えます。`;
+  } else {
     v.className = "ai-sel";
-    v.innerHTML = `<small>${esc(files[aiSel.fi].name)} · ${countChars(aiSel.text).toLocaleString()}字</small>${esc(aiSel.text.length > 400 ? aiSel.text.slice(0, 400) + "…" : aiSel.text)}`;
+    v.innerHTML = `<small>選んだ文章（${esc(files[aiSel.fi].name)}・${countChars(aiSel.text).toLocaleString()}字）</small>${esc(aiSel.text.length > 400 ? aiSel.text.slice(0, 400) + "…" : aiSel.text)}`;
   }
-  document.querySelectorAll('#aiPanel [data-act="para"], #aiPanel [data-act="voice"], #aiPanel [data-act="free"]').forEach((b) => { b.disabled = !ok; });
   aiFillChars();
 }
 async function aiFillChars() {
@@ -477,42 +514,54 @@ async function aiFillChars() {
   if (keep && names.includes(keep)) sel.value = keep;
 }
 
-/* ---------- 結果カード ---------- */
-function aiCard(tag, sub) {
+/* ---------- 結果 ---------- */
+// 結果は1件ずつ、パネル全体を使って見せる。タブに戻っても「これまでの結果」から開き直せる
+const AI_STATES = { busy: "処理中", ready: "未反映", none: "確認済み", done: "反映済み", error: "失敗" };
+function aiCard(tab, tag, sub, { show = true } = {}) {
   const id = ++aiCardSeq;
   const el = document.createElement("div");
   el.className = "ai-card";
-  el.innerHTML = `<div class="ai-card-h"><span class="ai-tag">${esc(tag)}</span><span class="sub">${esc(sub || "")}</span>
-      <button class="icon-btn" data-x aria-label="この結果を消す">${icon("i-x")}</button></div>
-    <div class="ai-card-b"></div><div class="ai-foot"></div>`;
-  $("#aiResSec").hidden = false;
+  el.innerHTML = `<div class="ai-card-b"></div><div class="ai-foot"></div>`;
+  el._tab = tab; el._title = tag; el._sub = sub || ""; el._state = "busy";
   $("#aiResults").prepend(el);
-  el.scrollIntoView({ block: "start", behavior: "smooth" });
   const ctrl = new AbortController();
   const body = el.querySelector(".ai-card-b");
   const foot = el.querySelector(".ai-foot");
   const t0 = Date.now();
   let timer = null, label = "";
   el._abort = (reason) => ctrl.abort(reason);
-  el.querySelector("[data-x]").onclick = () => { ctrl.abort(); el.remove(); if (!$("#aiResults").children.length) $("#aiResSec").hidden = true; };
+  aiShown[tab] = el;
+  if (show) aiGo(tab); else aiGo(aiTab);
+  const mark = (s) => { el._state = s; aiRecent(); };
+  const say = () => { const w = body.querySelector("[data-w]"); if (w) w.textContent = `${label}… ${Math.round((Date.now() - t0) / 1000)}秒`; };
+  const finish = (s) => {
+    clearInterval(timer); aiBusy(-1); mark(s);
+    if (!el.isConnected) return;
+    const seen = aiIsOpen && aiTab === tab && aiShown[tab] === el;
+    if (seen) $("#aiBody").scrollTop = 0;
+    else if (!ctrl.signal.aborted) {
+      el._unseen = true; aiRecent();
+      toast(s === "error" ? `${tag}に失敗しました` : `${tag}の結果が出ました`, s === "error");
+    }
+  };
   const card = {
-    id, el, body, foot, signal: ctrl.signal,
+    id, el, body, foot, mark, signal: ctrl.signal,
     abort() { ctrl.abort(); },
-    status(t) { if (t === label) return; label = t; const w = body.querySelector("[data-w]"); if (w) w.textContent = `${t}… ${Math.round((Date.now() - t0) / 1000)}秒`; },
+    status(t) { if (t === label) return; label = t; say(); },
     wait(t = "考えています") {
       label = t;
-      body.innerHTML = `<div class="ai-wait"><span class="spinner"></span><span data-w>${esc(label)}…</span><button class="btn btn-ghost" data-stop>中止</button></div>`;
+      body.innerHTML = `<div class="ai-wait"><span class="spinner"></span><span data-w>${esc(label)}…</span><button class="btn btn-ghost" data-stop>中止</button></div>${sub ? `<div class="cand-text ai-wait-src">${esc(sub)}</div>` : ""}`;
       body.querySelector("[data-stop]").onclick = () => ctrl.abort();
       clearInterval(timer);
-      timer = setInterval(() => { const w = body.querySelector("[data-w]"); if (w) w.textContent = `${label}… ${Math.round((Date.now() - t0) / 1000)}秒`; }, 1000);
+      timer = setInterval(say, 1000);
       aiBusy(1);
     },
     done(res) {
-      clearInterval(timer); aiBusy(-1);
+      finish("ready");
       if (res) foot.textContent = `${Math.round((Date.now() - t0) / 1000)}秒 · ${res.foot}`;
     },
     fail(e, withKey) {   // withKey: プロプランで失敗したときに、APIキーでやり直す関数
-      clearInterval(timer); aiBusy(-1);
+      finish("error");
       body.innerHTML = `<p class="ai-err">${esc(e.message)}</p>`;
       if (e.code === "setup" || e.code === "pc_off") body.insertAdjacentHTML("beforeend", `<a class="btn btn-ghost" href="${AI_SETUP_URL}" target="_blank" rel="noopener">はじめての設定を見る</a>`);
       if (aiKey && withKey && ["setup", "pc_off", "plan"].includes(e.code)) {
@@ -524,10 +573,37 @@ function aiCard(tag, sub) {
   };
   return card;
 }
+function aiCardDel(el) {
+  if (!el) return;
+  el._abort(); el.remove();
+  if (aiShown[el._tab] === el) aiShown[el._tab] = null;
+  aiGo(aiTab);
+}
 function aiClearCards(reason) {   // 処理中のものは止める。reason が leave なら、時間のかかる依頼は続けておく
   for (const el of [...$("#aiResults").children]) el._abort(reason);
   $("#aiResults").innerHTML = "";
-  $("#aiResSec").hidden = true;
+  aiShown.fix = aiShown.proof = aiShown.gen = null;
+  aiGo(aiTab);
+}
+// 依頼の画面の下に出す「これまでの結果」。処理中のものがあるタブには印を付ける
+function aiRecent() {
+  const cards = [...$("#aiResults").children];
+  for (const box of document.querySelectorAll("#aiPanel [data-recent]")) {
+    const mine = cards.filter((c) => c._tab === box.dataset.recent);
+    box.innerHTML = mine.length ? `<h3>これまでの結果</h3>` : "";
+    for (const c of mine) {
+      const b = document.createElement("button");
+      b.className = "ai-row " + c._state;
+      b.innerHTML = `<span class="m"><b>${esc(c._title)}</b><small>${esc(c._sub)}</small></span><span class="st">${AI_STATES[c._state]}</span>${icon("i-chev")}`;
+      b.onclick = () => { aiShown[c._tab] = c; aiGo(c._tab); };
+      box.appendChild(b);
+    }
+  }
+  document.querySelectorAll("#aiTabs [data-tab]").forEach((b) => {
+    const mine = cards.filter((c) => c._tab === b.dataset.tab);
+    b.classList.toggle("busy", mine.some((c) => c._state === "busy"));
+    b.classList.toggle("new", mine.some((c) => c._unseen));
+  });
 }
 function aiBusy(d) {
   aiRunning = Math.max(0, aiRunning + d);
@@ -585,13 +661,14 @@ async function aiSelAction(act) {
   if (!aiSel) return toast("先に本文の一部を選択してください", true);
   const sel = { ...aiSel };
   const instr = $("#aiFree").value.trim();
-  if (act === "free" && !instr) { $("#aiFree").focus(); return toast("どう直すかを入力してください", true); }
+  if (act === "free" && !instr) { aiSetFixMode("free", true); return toast("どう直すかを入力してください", true); }
   const speaker = aiSpeakerAt(sel.fi, sel.start);
   const who = act === "voice" ? ($("#aiChar").value || speaker) : "";
-  if (act === "voice" && !who) { $("#aiChar").focus(); return toast("キャラクターを選んでください", true); }
+  if (act === "voice" && !who) { aiSetFixMode("voice"); $("#aiChar").focus(); return toast("キャラクターを選んでください", true); }
   const head = sel.text.replace(/\s+/g, " ").slice(0, 40);
   const tag = { para: "言い換え", voice: `${who}のセリフに`, free: "指示して直す" }[act];
-  const card = aiCard(tag, head);
+  const card = aiCard("fix", tag, act === "free" ? instr.replace(/\s+/g, " ").slice(0, 40) : head);
+  card.el._texts = [sel.text];
   const task = {
     para: `# 依頼：言い換え案
 ⟦選択ここから⟧と⟦選択ここまで⟧で示した部分（下の <selection> と同じ文字列）について、別の言い回しを4案出してください。
@@ -630,40 +707,48 @@ ${sel.text}
   } catch (e) { card.fail(e); }
 }
 
+// 修正前の文章と、修正後の案をそのまま並べる
 function aiRenderCands(card, sel, data) {
   const cands = (data && data.candidates) || [];
   const b = card.body;
-  b.innerHTML = `<div class="ai-orig"><small>元の文章</small><div class="cand-text">${esc(sel.text)}</div></div>`
-    + (cands.length ? "" : `<p class="ai-err">案が返ってきませんでした。</p>`)
+  b.innerHTML = `<h4>修正前</h4><div class="cand-text ai-before">${esc(sel.text)}</div>`
+    + (cands.length ? `<h4>修正後${cands.length > 1 ? `の案（${cands.length}つ）` : ""}</h4>` : `<p class="ai-err">案が返ってきませんでした。</p>`)
+    + `<div class="ai-cands"></div>`
     + (data && data.comment ? `<p class="ai-comment">${esc(data.comment)}</p>` : "");
+  const list = b.querySelector(".ai-cands");
+  let used = null;   // いま本文に入っている案 { el, text, at }
+  const draw = () => {
+    list.classList.toggle("chosen", !!used);
+    for (const el of list.children) {
+      const on = used && used.el === el;
+      el.classList.toggle("applied", !!on);
+      el.querySelector("[data-ok]").hidden = !on;
+      el.querySelector("[data-apply]").innerHTML = on ? `${icon("i-undo")}元に戻す` : used ? "この案に替える" : `${icon("i-check")}この案にする`;
+    }
+    card.mark(used ? "done" : "ready");
+  };
   cands.forEach((c, i) => {
     const el = document.createElement("div");
     el.className = "cand";
-    el.innerHTML = `<div class="cand-text">${aiDiff(sel.text, c.text)}</div>
-      ${c.note ? `<div class="cand-note">${esc(c.note)}</div>` : ""}
-      <div class="cand-btns"><button class="btn btn-primary" data-apply>${icon("i-check")}反映</button><button class="btn btn-ghost" data-copy>コピー</button></div>`;
+    el.innerHTML = `<p class="ai-ok" data-ok hidden>${icon("i-check")}本文に入れました</p>
+      <div class="cand-text">${esc(c.text)}</div>
+      <div class="cand-note">案${i + 1}${c.note ? `：${esc(c.note)}` : ""}</div>
+      <div class="cand-btns"><button class="btn" data-apply></button><button class="btn btn-ghost" data-copy>コピー</button></div>`;
     el.querySelector("[data-copy]").onclick = () => aiCopy(c.text);
-    el.querySelector("[data-apply]").onclick = (ev) => {
-      if (el.classList.contains("applied")) {
-        // 反映済みを元に戻す
-        const at = aiLocate(sel.fi, el._at ?? sel.start, c.text);
-        if (at === null) return toast("反映した文章が見つからないため、戻せません（エディタの「元に戻す」を使ってください）", true);
-        aiReplace(sel.fi, at, at + c.text.length, sel.text);
-        el.classList.remove("applied");
-        ev.currentTarget.innerHTML = `${icon("i-check")}反映`;
-        return;
-      }
-      if (card.el.querySelector(".cand.applied")) return toast("この結果はすでに別の案を反映しています。先にそちらを戻してください", true);
-      const at = aiLocate(sel.fi, sel.start, sel.text);
-      if (at === null) return toast("元の文章が本文に見つかりません（書き換わった可能性があります）", true);
-      aiReplace(sel.fi, at, at + sel.text.length, c.text);
-      el._at = at;
-      el.classList.add("applied");
-      ev.currentTarget.innerHTML = `${icon("i-undo")}元に戻す`;
-      toast("反映しました");
+    el.querySelector("[data-apply]").onclick = () => {
+      const now = used ? { text: used.text, at: used.at } : { text: sel.text, at: sel.start };   // いま本文にある文章
+      const at = aiLocate(sel.fi, now.at, now.text);
+      if (at === null) return toast(used ? "入れた文章が本文に見つかりません（エディタの「元に戻す」を使ってください）" : "元の文章が本文に見つかりません（書き換わった可能性があります）", true);
+      const back = used && used.el === el;
+      aiReplace(sel.fi, at, at + now.text.length, back ? sel.text : c.text);
+      used = back ? null : { el, text: c.text, at };
+      card.el._texts = [sel.text, c.text];
+      draw();
+      toast(back ? "元の文章に戻しました" : "本文に入れました");
     };
-    b.appendChild(el);
+    list.appendChild(el);
   });
+  draw();
 }
 function aiCopy(text) {
   (navigator.clipboard ? navigator.clipboard.writeText(text) : Promise.reject()).then(() => toast("コピーしました"), () => toast("コピーできませんでした", true));
@@ -676,7 +761,7 @@ async function aiGenerate(target, useKey) {
   const si = aiFileIndex(srcName), di = aiFileIndex(dstName);
   if (si < 0 || !files[si].content.trim()) return toast(`${srcName} が空なので生成できません`, true);
   if (di < 0) return toast(`このフォルダには ${dstName} がありません`, true);
-  const note = $("#aiWholeNote").value.trim();
+  const note = $("#aiGenNote").value.trim();
   const task = target === "script"
     ? `# 依頼：プロットから script.md を書く
 上の plot.md をプロットとして、台詞生成スキル（ratpark-scriptgen）の入力・出力フォーマットと「script.md ファイルへの保存ルール」「エピソード構成の型」に従って、この話の script.md の全文を書いてください。
@@ -693,7 +778,7 @@ async function aiGenerate(target, useKey) {
   const prompt = `${scene}
 
 ${task}${note ? `\n\n作者からの追加の指示：\n<instruction>\n${note}\n</instruction>` : ""}`;
-  const card = aiCard(target === "script" ? "スクリプト生成" : "プロット生成", `${srcName} → ${dstName}`);
+  const card = aiCard("gen", target === "script" ? "スクリプト生成" : "プロット生成", `${srcName} → ${dstName}`);
   card.wait("書いています");
   let pre = null;
   try {
@@ -723,12 +808,11 @@ function aiRenderWhole(card, di, text, truncated) {
   const errs = chk ? chk.issues.filter((i) => i.level === "ERROR").length : 0;
   const warns = chk ? chk.issues.length - errs : 0;
   const has = f.content.trim().length > 0;
-  card.body.innerHTML = `<pre class="ai-pre">${esc(text)}</pre>
-    <p class="ai-meta">${countChars(text).toLocaleString()}字${chk ? ` · 機械チェック ERROR ${errs} · WARN ${warns}` : ""}${truncated ? ` · <b class="ai-err">長すぎて途中で切れています</b>` : ""}</p>
-    <div class="cand-btns">
+  card.body.innerHTML = `<p class="ai-meta"><span>${countChars(text).toLocaleString()}字${chk ? ` · 機械チェック ERROR ${errs} · WARN ${warns}` : ""}${truncated ? ` · <b class="ai-err">長すぎて途中で切れています</b>` : ""}</span><button data-c>コピー</button></p>
+    <pre class="ai-pre">${esc(text)}</pre>
+    <div class="cand-btns ai-bar">
       <button class="btn btn-primary" data-r>${icon("i-check")}${has ? `${esc(f.name)} を置き換え` : `${esc(f.name)} に入れる`}</button>
       ${has ? `<button class="btn btn-ghost" data-a>末尾に追加</button>` : ""}
-      <button class="btn btn-ghost" data-c>コピー</button>
     </div>`;
   card.body.querySelector("[data-c]").onclick = () => aiCopy(text);
   const apply = async (how) => {
@@ -745,8 +829,10 @@ function aiRenderWhole(card, di, text, truncated) {
       aiReplace(di, cur.content.length, cur.content.length, sep + text, { select: false });
     }
     if (how === "replace") ed.scrollTop = 0;
-    card.body.querySelectorAll(".cand-btns .btn").forEach((b) => { b.disabled = true; });
-    card.body.insertAdjacentHTML("beforeend", `<p class="ai-ok">${icon("i-check")}${how === "replace" ? "置き換えました" : "末尾に追加しました"}。保存すると GitHub に反映されます。</p>`);
+    card.body.querySelector(".ai-bar").remove();
+    card.body.insertAdjacentHTML("afterbegin", `<p class="ai-ok big">${icon("i-check")}${esc(cur.name)} ${how === "replace" ? "を置き換えました" : "の末尾に追加しました"}。保存すると GitHub に反映されます。</p>`);
+    card.mark("done");
+    $("#aiBody").scrollTop = 0;
   };
   card.body.querySelector("[data-r]").onclick = () => apply("replace");
   const a = card.body.querySelector("[data-a]");
@@ -760,7 +846,7 @@ async function aiProofread(useKey) {
   const content = files[fi].content;
   const chk = RatParkProofread.check(content);
   const errs = chk.issues.filter((i) => i.level === "ERROR");
-  const note = $("#aiWholeNote").value.trim();
+  const note = $("#aiPfNote").value.trim();
   const numbered = content.split("\n").map((l, i) => `L${i + 1}: ${l}`).join("\n");
   const issues = chk.issues.map((i) => `- L${i.line} [${i.level} ${i.rule}] ${i.speaker ? i.speaker + "：" : ""}${i.message}`
     + (i.cell ? `\n  GASに取り込んだ後のText：\n  ${i.cell.replace(/\n/g, "\n  ")}` : "")).join("\n");
@@ -789,7 +875,7 @@ ${note ? `\n## 作者からの追加の指示\n<instruction>\n${note}\n</instruc
 - シートでの手作業が必要なもの（W1・W2・W6 など md 上で直さないもの）は items に入れず、summary に書く
 - 直す必要がなければ items は空にする
 - summary には、全体の所見とシート作業を2〜4文で書く`;
-  const card = aiCard("校正", "script.md");
+  const card = aiCard("proof", "校正", "script.md");
   card.wait("校正しています");
   try {
     const res = await aiRun({
@@ -805,7 +891,7 @@ async function aiResume(job) {
   const k = job.keep, pf = k.kind === "proofread";
   const i = aiFileIndex(pf || k.kind === "script" ? "script.md" : "plot.md");
   if (i < 0) return aiJobDrop(job);
-  const card = aiCard({ proofread: "校正", script: "スクリプト生成", plot: "プロット生成" }[k.kind], "前回の続き");
+  const card = aiCard(pf ? "proof" : "gen", { proofread: "校正", script: "スクリプト生成", plot: "プロット生成" }[k.kind], "前回の続き", { show: false });
   card.wait("結果を確認しています");
   try {
     const res = await aiPlanWait(job, { schema: pf ? AI_PF_SCHEMA : null, signal: card.signal, onStatus: card.status });
@@ -828,44 +914,51 @@ function aiFindEdit(text, it) {
 }
 function aiRenderProofread(card, fi, base, chk, data) {
   const items = ((data && data.items) || []).map((it, i) => ({ ...it, i, loc: aiFindEdit(base, it) }));
-  const autos = items.filter((x) => x.kind === "auto").length;
   const b = card.body;
-  b.innerHTML = `<p class="ai-comment">${esc((data && data.summary) || "")}</p>
-    <p class="ai-meta">自動修正 ${autos}件 · 警告 ${items.length - autos}件（警告は初期状態でチェックを外しています）</p>
-    ${items.length ? `<div class="pf-tools"><button class="btn btn-ghost" data-all>すべて選ぶ</button><button class="btn btn-ghost" data-none>すべて外す</button></div>` : ""}
-    <div class="pf-list"></div>
-    ${items.length ? `<div class="cand-btns"><button class="btn btn-primary" data-apply></button></div>` : `<p class="ai-ok">${icon("i-check")}直すところは見つかりませんでした。</p>`}`;
-  const list = b.querySelector(".pf-list");
-  for (const it of items) {
-    const row = document.createElement("label");
-    row.className = "pf-item " + it.kind + (it.loc ? "" : " lost");
-    row.innerHTML = `<input type="checkbox" ${it.kind === "auto" && it.loc ? "checked" : ""} ${it.loc ? "" : "disabled"}>
-      <div class="pf-main">
-        <div class="pf-h"><span class="pf-kind">${it.kind === "auto" ? "自動修正" : "警告"}</span><b>${esc(it.short || it.rule)}</b><span class="pf-rule">${esc(it.rule)}</span><button type="button" class="pf-line" data-line="${it.line}">L${it.line}</button></div>
-        <div class="cand-text pf-diff">${aiDiff(it.before, it.after)}</div>
-        ${it.reason ? `<div class="cand-note">${esc(it.reason)}</div>` : ""}
-        ${it.why ? `<div class="cand-note pf-why">${esc(it.why)}</div>` : ""}
-        ${it.loc ? "" : `<div class="cand-note ai-err">本文に修正前の文字列が見つからないため、反映できません</div>`}
-      </div>`;
-    row._it = it;
-    list.appendChild(row);
+  const summary = data && data.summary ? `<h4>全体の所見</h4><p class="ai-comment">${esc(data.summary)}</p>` : "";
+  if (!items.length) {
+    b.innerHTML = `<p class="ai-ok big">${icon("i-check")}直すところは見つかりませんでした。</p>${summary}`;
+    card.mark("none");
+    return;
   }
-  const btn = b.querySelector("[data-apply]");
-  const count = () => { if (btn) btn.innerHTML = `${icon("i-check")}選んだ ${list.querySelectorAll("input:checked").length} 件を反映`; };
+  b.innerHTML = `<div class="pf-list"></div>${summary}
+    <div class="cand-btns ai-bar"><button class="btn btn-primary" data-apply></button><button class="btn btn-ghost" data-all></button></div>`;
+  const list = b.querySelector(".pf-list");
+  for (const [kind, title, help] of [["auto", "直したほうがよい所", ""], ["warn", "確認してほしい所", "判断が分かれるため、最初は選んでいません。"]]) {
+    const mine = items.filter((x) => x.kind === kind);
+    if (!mine.length) continue;
+    list.insertAdjacentHTML("beforeend", `<h4>${title}（${mine.length}件）${help ? `<small>${help}</small>` : ""}</h4>`);
+    for (const it of mine) {
+      const row = document.createElement("label");
+      row.className = "pf-item " + it.kind + (it.loc ? "" : " lost");
+      row.innerHTML = `<div class="pf-h"><input type="checkbox" ${it.kind === "auto" && it.loc ? "checked" : ""} ${it.loc ? "" : "disabled"}>
+          <b>${esc(it.short || it.rule)}</b><button type="button" class="pf-line" data-line="${it.line}">${it.line}行目を見る</button></div>
+        <dl class="pf-ba"><dt>修正前</dt><dd class="b">${esc(it.before)}</dd><dt>修正後</dt><dd>${it.after ? esc(it.after) : "（削除）"}</dd></dl>
+        ${it.reason ? `<div class="cand-note">${esc(it.reason)}</div>` : ""}
+        ${it.why ? `<div class="cand-note">${esc(it.why)}</div>` : ""}
+        ${it.loc ? "" : `<div class="cand-note ai-err">本文に修正前の文章が見つからないため、反映できません</div>`}`;
+      row._it = it;
+      list.appendChild(row);
+    }
+  }
+  const btn = b.querySelector("[data-apply]"), all = b.querySelector("[data-all]");
+  const boxes = () => [...list.querySelectorAll("input:not(:disabled)")];
+  const count = () => {
+    const n = boxes().filter((c) => c.checked).length;
+    btn.innerHTML = `${icon("i-check")}選んだ ${n} 件を反映`;
+    btn.disabled = !n;
+    all.textContent = n === boxes().length ? "すべて外す" : "すべて選ぶ";
+  };
   list.addEventListener("change", count);
   list.addEventListener("click", (e) => { const l = e.target.closest("[data-line]"); if (l) { e.preventDefault(); aiJumpLine(fi, +l.dataset.line); } });
-  const all = b.querySelector("[data-all]"), none = b.querySelector("[data-none]");
-  if (all) all.onclick = () => { list.querySelectorAll("input:not(:disabled)").forEach((c) => { c.checked = true; }); count(); };
-  if (none) none.onclick = () => { list.querySelectorAll("input").forEach((c) => { c.checked = false; }); count(); };
+  all.onclick = () => { const on = !boxes().every((c) => c.checked); boxes().forEach((c) => { c.checked = on; }); count(); };
   count();
-  if (!btn) return;
   btn.onclick = () => {
     const f = files[fi];
     if (f.content !== base) return toast("校正を頼んだあとに script.md が変わったため反映できません。もう一度校正してください", true);
-    const picked = [...list.querySelectorAll(".pf-item")].filter((r) => r.querySelector("input").checked).map((r) => r._it);
-    if (!picked.length) return toast("反映する項目を選んでください", true);
+    const rows = [...list.querySelectorAll(".pf-item")].filter((r) => r.querySelector("input").checked);
     // 後ろから順に置き換える。重なる修正は先に来たものだけ使う
-    picked.sort((a, b2) => a.loc.start - b2.loc.start);
+    const picked = rows.map((r) => r._it).sort((x, y) => x.loc.start - y.loc.start);
     const used = [];
     let lastEnd = -1;
     for (const it of picked) { if (it.loc.start >= lastEnd) { used.push(it); lastEnd = it.loc.end; } }
@@ -877,10 +970,11 @@ function aiRenderProofread(card, fi, base, chk, data) {
     const after = RatParkProofread.check(text);
     const e2 = after.issues.filter((i) => i.level === "ERROR").length;
     list.querySelectorAll("input").forEach((c) => { c.disabled = true; });
-    btn.disabled = true;
-    b.querySelectorAll(".pf-tools .btn").forEach((x) => { x.disabled = true; });
-    b.insertAdjacentHTML("beforeend", `<p class="ai-ok">${icon("i-check")}${used.length}件を反映しました${used.length < picked.length ? `（重なっていた ${picked.length - used.length}件は除外）` : ""}。
-      機械チェック：ERROR ${e2} · WARN ${after.issues.length - e2}。保存すると「校正」として記録されます。</p>`);
+    rows.forEach((r) => { if (used.includes(r._it)) { r.classList.add("applied"); r.querySelector("input").outerHTML = icon("i-check"); } });
+    b.querySelector(".ai-bar").remove();
+    b.insertAdjacentHTML("afterbegin", `<p class="ai-ok big">${icon("i-check")}<span>${used.length}件を本文に反映しました${used.length < picked.length ? `（重なっていた ${picked.length - used.length}件は除外）` : ""}。保存すると「校正」として記録されます。<small>機械チェック：ERROR ${e2} · WARN ${after.issues.length - e2}</small></span></p>`);
+    card.mark("done");
+    $("#aiBody").scrollTop = 0;
     aiPfRender();
   };
 }
@@ -941,10 +1035,11 @@ async function aiPfRender() {
     else lines.push("履歴に校正の記録がないため、機械チェックの結果から推定しています");
     if (f.aiProofread) lines.push("AI の校正を反映済み（まだ保存していません）");
     lines.push(`機械チェック（シートの自動校正と同じ判定）：ERROR ${s.E} · WARN ${s.W}`);
+    const open = box.querySelector(".pf-why[open]") ? "open" : "";
     box.innerHTML = `<div class="pf ${lvl}">
       <div class="pf-top"><b>${s.score}%</b><span>${label}</span></div>
       <div class="pf-bar"><i style="width:${s.score}%"></i></div>
-      ${lines.map((l) => `<small>${l}</small>`).join("")}
+      <details class="pf-issues pf-why" ${open}><summary>この数字の理由</summary>${lines.map((l) => `<small>${l}</small>`).join("")}</details>
       ${chk.issues.length ? `<details class="pf-issues"><summary>機械チェックの指摘を見る（${chk.issues.length}件）</summary>
         ${chk.issues.slice(0, 80).map((i) => `<button type="button" class="pf-issue" data-line="${i.line}"><span class="pf-rule ${i.level === "ERROR" ? "e" : ""}">${i.rule}</span>L${i.line} ${esc(i.message)}</button>`).join("")}</details>` : ""}
     </div>`;
@@ -959,8 +1054,7 @@ function aiOnFolder() {
   aiSel = null;
   aiPfState = null;
   aiClearCards("leave");
-  $("#aiFree").value = "";
-  $("#aiWholeNote").value = "";
+  $("#aiFree").value = $("#aiPfNote").value = $("#aiGenNote").value = "";
   $("#aiSelbar").hidden = true;
   if (folder === null) return;
   aiJobSweep();

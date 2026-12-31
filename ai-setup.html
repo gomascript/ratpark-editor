@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>AI執筆補助 はじめての設定</title>
+<style>
+:root { color-scheme: light; --line: #e8e5df; --muted: #6e6a64; --accent: #a94f30; --soft: #fbeee8; }
+* { box-sizing: border-box; }
+body { margin: 0; font: 16px/1.75 "BIZ UDPGothic", "Hiragino Sans", "Yu Gothic UI", "Noto Sans JP", sans-serif; color: #1f1e1c; background: #fff; }
+main { max-width: 720px; margin: 0 auto; padding: 24px 18px 64px; }
+h1 { font-size: 24px; line-height: 1.4; margin: 0 0 12px; }
+h2 { font-size: 20px; margin: 40px 0 8px; padding-top: 20px; border-top: 1px solid var(--line); }
+h3 { font-size: 16px; margin: 24px 0 6px; }
+p, li { margin: 6px 0; }
+ol, ul { padding-left: 1.4em; margin: 6px 0; }
+a { color: var(--accent); }
+code { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: .9em; background: #f3f1ed; border-radius: 5px; padding: 1px 5px; overflow-wrap: anywhere; }
+.cmd { display: flex; align-items: flex-start; gap: 8px; background: #2a2825; color: #fff; border-radius: 10px; padding: 10px 10px 10px 14px; margin: 6px 0 12px; }
+.cmd code { background: none; padding: 5px 0; flex: 1; min-width: 0; white-space: pre-wrap; }
+.cmd button { flex: none; font: inherit; font-size: 13px; border: 0; border-radius: 7px; padding: 5px 12px; background: #fff; color: #1f1e1c; cursor: pointer; }
+.box { background: var(--soft); border-radius: 12px; padding: 12px 16px; margin: 14px 0; }
+.warn { background: #fff4d6; }
+.os { font-weight: 700; font-size: 14px; margin: 10px 0 0; }
+.muted { color: var(--muted); font-size: 14px; }
+</style>
+</head>
+<body><main>
+<h1>AI執筆補助 はじめての設定</h1>
+<p>AI執筆補助は、契約中の Claude プロプランで動きます。<b>APIキーは登録しなくても、すべての機能が使えます。</b></p>
+<div class="box warn"><b>執筆中は PC を起動しておいてください。</b><br>
+PC で「RatPark AI係」の画面を開いている間は、PC が AI を動かします。PC の電源が切れている、スリープしている、画面を閉じているときは、代わりに GitHub で動くため、1回に1〜数分かかります。</div>
+<p>設定は次の2つです。<b>まず「1. PC で動かす」だけで使い始められます。</b>PC を切っているときにも使いたくなったら「2」も設定してください。</p>
+
+<h2>1. PC で動かす（おすすめ）</h2>
+<h3>最初に1回だけ</h3>
+<ol>
+  <li><a href="https://nodejs.org/ja/download" target="_blank" rel="noopener">Node.js</a> の LTS 版を PC に入れます。</li>
+  <li>Claude Code を入れます（入っていれば飛ばす）。Windows は PowerShell、Mac はターミナルで実行します。
+    <p class="os">Windows</p><div class="cmd"><code>irm https://claude.ai/install.ps1 | iex</code></div>
+    <p class="os">Mac</p><div class="cmd"><code>curl -fsSL https://claude.ai/install.sh | bash</code></div></li>
+  <li>画面を開き直して、次を実行します。ブラウザが開いたら、プロプランを契約しているアカウントでログインします。終わったら <code>/exit</code> で閉じます。
+    <div class="cmd"><code>claude</code></div></li>
+  <li>「AI係」を PC に保存して起動します。
+    <p class="os">Windows</p><div class="cmd"><code>irm https://gomascript.github.io/ratpark-editor/worker/ratpark-ai.mjs -OutFile "$HOME\ratpark-ai.mjs"; node "$HOME\ratpark-ai.mjs"</code></div>
+    <p class="os">Mac</p><div class="cmd"><code>curl -fsSL https://gomascript.github.io/ratpark-editor/worker/ratpark-ai.mjs -o ~/ratpark-ai.mjs &amp;&amp; node ~/ratpark-ai.mjs</code></div></li>
+  <li>リポジトリを聞かれたらそのまま Enter、トークンを聞かれたら、アプリに入れているものと同じ GitHub のトークンを貼り付けて Enter を押します。
+    <p class="muted">トークンが手元にないときは、<a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">新しく作れます</a>（対象は原稿リポジトリだけ、権限は Contents の Read and write）。今のトークンはそのまま使えます。</p></li>
+  <li>「RatPark AI係を起動しました」と出たら完了です。アプリの AI パネルが「PC につながっています」に変わります。</li>
+</ol>
+<h3>書くときに毎回</h3>
+<p>PC を起動して、次を実行します。画面は開いたままにしてください。</p>
+<p class="os">Windows</p><div class="cmd"><code>node "$HOME\ratpark-ai.mjs"</code></div>
+<p class="os">Mac</p><div class="cmd"><code>node ~/ratpark-ai.mjs</code></div>
+<p class="muted">PC がスリープすると止まります。長く書くときは、PC の設定でスリープまでの時間を延ばしてください。</p>
+
+<h2>2. GitHub で動かす（PC を切っているとき用）</h2>
+<ol>
+  <li>PC で次を実行し、ブラウザで許可します。画面に認証トークンが出ます。
+    <div class="cmd"><code>claude setup-token</code></div></li>
+  <li><a href="https://github.com/gomascript/RatRark_scenario/settings/secrets/actions/new" target="_blank" rel="noopener">原稿リポジトリの登録画面</a>を開き、Name に次の名前、Secret に認証トークンを貼り付けて「Add secret」を押します。
+    <div class="cmd"><code>CLAUDE_CODE_OAUTH_TOKEN</code></div></li>
+  <li>アプリの設定で「AI を動かす場所」を「GitHub だけ」にして試します。動いたら「自動」に戻します。</li>
+</ol>
+<div class="box warn"><b>認証トークンは、上の登録画面以外に貼らないでください。</b>チャットやメモにも残さないでください。有効期限は1年です。切れたら同じ手順で作り直します。</div>
+
+<h2>APIキー（任意）</h2>
+<p>登録しなくても動きます。<a href="https://platform.claude.com/settings/keys" target="_blank" rel="noopener">Claude Console</a> の APIキーをアプリの設定で登録すると、言い換え・セリフ・指示して直す、の3つを直接処理するので速くなります。プロプランとは別の従量課金です。校正と生成は、登録してもプロプランで動きます。</p>
+
+<h2>知っておくこと</h2>
+<ul>
+  <li>普段の Claude と同じ利用枠を使います。上限に達すると、時間がたつまで AI は使えません。</li>
+  <li>GitHub で動かすと、GitHub Actions の無料枠を使います。</li>
+  <li>処理の間だけ、原稿リポジトリに <code>ai-pc/</code> か <code>ai-gh/</code> で始まる一時ブランチができます。受け取ると自動で消えます。</li>
+</ul>
+</main>
+<script>
+for (const c of document.querySelectorAll(".cmd")) {
+  const b = document.createElement("button");
+  b.textContent = "コピー";
+  b.onclick = () => navigator.clipboard.writeText(c.querySelector("code").textContent).then(() => { b.textContent = "コピーしました"; setTimeout(() => { b.textContent = "コピー"; }, 1500); }, () => { b.textContent = "手で選んでください"; });
+  c.appendChild(b);
+}
+</script>
+</body></html>

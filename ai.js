@@ -1,7 +1,9 @@
 "use strict";
 /* ============================== AI 執筆補助 ==============================
- * Claude API をブラウザから直接呼ぶ。API キーはこの端末のブラウザ（localStorage）にだけ置き、
- * api.anthropic.com にだけ送る。
+ * AI の動かし方は2通り。
+ *   1. プロプラン … 作者の PC か GitHub で Claude Code を動かす（ai-plan.js）。APIキーなしで全機能が動く
+ *   2. APIキー（任意）… 登録すると、選択箇所の直しだけ Claude API を直接呼んで速くする。
+ *      キーはこの端末のブラウザ（localStorage）にだけ置き、api.anthropic.com にだけ送る
  * AI の出力はその場では本文に入れない。パネルに案として並べ、作者が「反映」を押したときだけ
  * 本文を書き換える（エディタの「元に戻す」でも戻せる）。
  * キャラクターの声・書式・表記は、原稿リポジトリにあるスキル（台詞生成・プロット生成・校正）と
@@ -12,11 +14,11 @@
 const AI_SDK_URL = "./vendor/anthropic-sdk-1.20.0.js";
 // 料金は 100万トークンあたりの米ドル（目安の表示用）。cw はキャッシュ書き込み（1時間）、cr はキャッシュ読み込み
 const AI_MODELS = {
-  "claude-opus-5-6": { label: "Claude Opus 5.6（高品質・標準）", short: "Opus 5.6", in: 4, out: 20, cw: 8, cr: 0.2, fallback: true },
-  "claude-sonnet-5-6": { label: "Claude Sonnet 5.6（速い・安い）", short: "Sonnet 5.6", in: 2, out: 10, cw: 4, cr: 0.1, fallback: true },
-  "claude-haiku-5-5": { label: "Claude Haiku 5.5（最安・簡単な直し向け）", short: "Haiku 5.5", in: 0.1, out: 0.5, cw: 0.2, cr: 0.01, fallback: false },
+  "claude-opus-5-6": { label: "Opus 5.6（高品質・高め）", short: "Opus 5.6", in: 4, out: 20, cw: 8, cr: 0.2, fallback: true },
+  "claude-sonnet-5-6": { label: "Sonnet 5.6（標準）", short: "Sonnet 5.6", in: 2, out: 10, cw: 4, cr: 0.1, fallback: true },
+  "claude-haiku-5-5": { label: "Haiku 5.5（最安）", short: "Haiku 5.5", in: 0.1, out: 0.5, cw: 0.2, cr: 0.01, fallback: false },
 };
-const AI_DEFAULT_MODEL = "claude-opus-5-6";
+const AI_DEFAULT_MODEL = "claude-sonnet-5-6";
 const AI_SOURCES = [
   ["ratpark-scriptgen", ".claude/skills/ratpark-scriptgen/SKILL.md"],
   ["ratpark-plotgen", ".claude/skills/ratpark-plotgen/SKILL.md"],
@@ -27,7 +29,7 @@ const AI_PREAMBLE = `あなたは、スマホ向けの執筆エディタ「RatPa
 作者は Rat Park（地下都市ラットパーク／組織モノリス／脳拡張・JB回路を扱うSF ADV）のシナリオを書いています。
 各話は plot.md（プロット）と script.md（台本）の2ファイルでできています。
 
-この下に、作者がこの作品のために用意したスキル（台詞生成 ratpark-scriptgen・プロット生成 ratpark-plotgen・校正 ratpark-proofread）と用語集の全文を載せます。
+この下に、作者がこの作品のために用意したスキル（台詞生成 ratpark-scriptgen・プロット生成 ratpark-plotgen・校正 ratpark-proofread）と用語集から、今回の依頼に必要な部分を抜き出して載せます。
 キャラクターの声・書式・表記・用語は、必ずこれらに従ってください。
 
 このアプリでは次のように動きます。
@@ -43,7 +45,7 @@ let aiIsOpen = false, aiRunning = 0, aiCardSeq = 0;
 let aiPfState = null;    // 校正状態 { folder, hist, histP }
 let aiPfTimer = null;
 
-const aiModel = () => (AI_MODELS[settings.aiModel] ? settings.aiModel : AI_DEFAULT_MODEL);
+const aiModel = () => (AI_MODELS[settings.aiFastModel] ? settings.aiFastModel : AI_DEFAULT_MODEL);
 class AiFail extends Error { constructor(msg, code) { super(msg); this.code = code; } }
 
 /* ---------- SDK とスキルの読み込み ---------- */
@@ -66,14 +68,47 @@ function aiSources() {
   })).catch((e) => { aiSrcP = null; throw e; });
   return aiSrcP;
 }
-function aiSystemText(src) {
+/* ---------- 依頼に必要な部分だけを抜き出す（読む量を減らして、利用枠・料金・待ち時間を抑える） ---------- */
+const aiSections = (md) => md.split(/\n(?=## )/);
+// 見出しが keys で始まる節だけを残す。1つでも見つからなければ、構成が変わったとみなして全文を使う
+function aiPick(md, keys) {
+  const secs = aiSections(md);
+  const got = keys.map((k) => secs.find((x) => x.startsWith("## " + k)));
+  return got.every(Boolean) ? got.join("\n") : md;
+}
+const aiOmit = (md, keys) => aiSections(md).filter((x) => !keys.some((k) => x.startsWith("## " + k))).join("\n");
+// ボイスプロファイルは、出てくるキャラクターの分だけ残す
+function aiSlimVoices(md, text, who) {
+  const labels = [...text.matchAll(/^(.{1,30}?)：/gm)].map((m) => m[1].replace(/【.*?】$/, "").trim()).concat(who || []).filter((x) => x.length > 1);
+  return aiSections(md).map((sec) => {
+    if (!sec.startsWith("## ボイスプロファイル")) return sec;
+    const [head, ...profs] = sec.split(/\n(?=### )/);
+    return [head, ...profs.filter((p) => {
+      const name = p.slice(4).split("\n")[0].trim();
+      return /^[▼※]/.test(name) || text.includes(name) || labels.some((l) => name.includes(l));
+    })].join("\n");
+  }).join("\n");
+}
+// 用語集は、文中に出てくる用語の説明だけ残す。表記を確かめられるように、用語名は全部載せる
+function aiSlimGlossary(md, text) {
+  const ents = md.split(/\n(?=#{2,3} )/).filter((x) => x.startsWith("### ")).map((x) => ({ name: x.slice(4).split("\n")[0].trim(), t: x.trim() }));
+  if (!ents.length) return md;
+  return `用語の一覧：${ents.map((e) => e.name).join("、")}\n\n${ents.filter((e) => text.includes(e.name)).map((e) => e.t).join("\n\n")}`.trim();
+}
+async function aiSystem(kind, text, who) {
+  const src = await aiSources();
+  const get = (n) => (src.find((s) => s.name === n) || {}).text || "";
+  const sg = aiSlimVoices(get("ratpark-scriptgen"), text, who), pf = get("ratpark-proofread");
+  const skills = {
+    small: { "ratpark-scriptgen": aiPick(sg, ["ボイスプロファイル", "関係性別の口調", "作家としての品質原則", "出力フォーマット"]) },
+    script: { "ratpark-scriptgen": sg, "ratpark-proofread": aiPick(pf, ["自動修正するもの", "ト書きの書き方", "取り込み時に起きること"]) },
+    plot: { "ratpark-plotgen": get("ratpark-plotgen") },
+    proofread: { "ratpark-scriptgen": aiPick(sg, ["ボイスプロファイル", "関係性別の口調"]), "ratpark-proofread": aiOmit(pf, ["findings.json", "校正レポート"]) },
+  }[kind];
   const parts = [AI_PREAMBLE];
-  for (const s of src) {
-    if (!s.text) continue;
-    parts.push(s.name === "用語集"
-      ? `<glossary path="${s.path}">\n${s.text}\n</glossary>`
-      : `<skill name="${s.name}" path="${s.path}">\n${s.text}\n</skill>`);
-  }
+  for (const [name, t] of Object.entries(skills)) if (t) parts.push(`<skill name="${name}">\n${t}\n</skill>`);
+  const g = get("用語集");
+  if (g) parts.push(`<glossary>\n${aiSlimGlossary(g, text)}\n</glossary>`);
   return parts.join("\n\n");
 }
 // 台詞生成スキルのボイスプロファイルからキャラクター名を拾う
@@ -95,7 +130,7 @@ function aiError(e, A) {
   if (e && e.code && typeof isConnError === "function" && isConnError(e)) return new AiFail("GitHub のトークンが無効なため、スキルを読み込めませんでした");
   if (A) {
     if (e instanceof A.APIUserAbortError) return new AiFail("中止しました", "abort");
-    if (e instanceof A.AuthenticationError) return new AiFail("Claude の APIキーが無効です。設定からキーを入れ直してください", "key");
+    if (e instanceof A.AuthenticationError) return new AiFail("Claude の APIキーが無効です。入れ直すか、キーを削除すればプロプランで動きます", "key");
     if (e instanceof A.PermissionDeniedError) return new AiFail("この APIキーでは、選んだモデルを使えません");
     if (e instanceof A.RateLimitError) return new AiFail("利用の上限に達しました。少し待ってから試してください");
     if (e instanceof A.BadRequestError) return new AiFail("Claude が依頼を受け付けませんでした：" + String(e.message).slice(0, 240));
@@ -104,19 +139,23 @@ function aiError(e, A) {
   }
   return new AiFail(String((e && e.message) || e).slice(0, 240));
 }
-async function aiCall({ prompt, schema, effort = "medium", maxTokens = 16000, onText, signal }) {
+// 小さな直しは APIキーがあれば直接呼ぶ。それ以外はプロプランで動かす
+async function aiRun(o) {
+  const system = await aiSystem(o.kind, o.context, o.who).catch((e) => { throw aiError(e); });
+  if (aiKey && (o.kind === "small" || o.useKey)) return aiCall({ ...o, system });
+  return aiPlanCall({ ...o, prompt: `${system}\n\n----\n\n${o.prompt}` });
+}
+async function aiCall({ system, prompt, schema, effort = "medium", maxTokens = 16000, onText, signal }) {
   if (!aiKey) throw new AiFail("Claude の APIキーが設定されていません", "key");
   let mod;
   try {
-    const [src, m] = await Promise.all([aiSources(), aiSdk()]);
-    mod = m;
+    mod = await aiSdk();
     const model = aiModel();
     const client = new mod.Anthropic({ apiKey: aiKey, dangerouslyAllowBrowser: true });
     const params = {
       model,
       max_tokens: maxTokens,
-      // スキルと用語集は毎回同じなので 1時間キャッシュして、2回目以降を安く速くする
-      system: [{ type: "text", text: aiSystemText(src), cache_control: { type: "ephemeral", ttl: "1h" } }],
+      system,
       messages: [{ role: "user", content: prompt }],
       output_config: { effort, ...(schema ? { format: mod.betaJSONSchemaOutputFormat(schema) } : {}) },
     };
@@ -133,7 +172,7 @@ async function aiCall({ prompt, schema, effort = "medium", maxTokens = 16000, on
       if (msg.stop_reason === "max_tokens") throw new AiFail("出力が長すぎて途中で切れました。範囲を狭めて試してください");
       try { parsed = msg.parsed_output ?? JSON.parse(text); } catch { throw new AiFail("AI の出力を読み取れませんでした。もう一度実行してください"); }
     }
-    return { msg, text, parsed, model, truncated: msg.stop_reason === "max_tokens" };
+    return { text, parsed, truncated: msg.stop_reason === "max_tokens", foot: "APIキー · " + aiCost(msg.usage, model) };
   } catch (e) {
     throw aiError(e, mod && mod.Anthropic);
   }
@@ -147,12 +186,21 @@ function aiCost(usage, model) {
 }
 
 /* ---------- 文脈と範囲 ---------- */
+const AI_AROUND = 800, AI_PLOT_MAX = 1500;   // 小さな直しで渡す、選択箇所の前後とプロットの字数
+function aiAround(body, mark) {
+  let a = Math.max(0, mark.start - AI_AROUND), b = Math.min(body.length, mark.end + AI_AROUND);
+  if (a > 0) { const n = body.lastIndexOf("\n\n", a); a = n < 0 || a - n > 400 ? a : n + 2; }
+  if (b < body.length) { const n = body.indexOf("\n\n", b); b = n < 0 || n - b > 400 ? b : n; }
+  return (a > 0 ? "（前略）\n" : "") + body.slice(a, mark.start) + "⟦選択ここから⟧" + body.slice(mark.start, mark.end) + "⟦選択ここまで⟧" + body.slice(mark.end, b) + (b < body.length ? "\n（後略）" : "");
+}
 function aiScene({ mark, only } = {}) {
   const out = [`<scene folder="${folder}">`];
   files.forEach((f, i) => {
     if (only && !only.includes(f.name)) return;
     let body = f.content;
-    if (mark && mark.fi === i) body = body.slice(0, mark.start) + "⟦選択ここから⟧" + body.slice(mark.start, mark.end) + "⟦選択ここまで⟧" + body.slice(mark.end);
+    if (mark && mark.fi === i) body = aiAround(body, mark);
+    else if (mark && f.name !== "plot.md") return;   // 小さな直しでは、プロット以外のほかのファイルは渡さない
+    else if (mark && body.length > AI_PLOT_MAX) body = body.slice(0, AI_PLOT_MAX) + "\n（以下略）";
     out.push(`<file name="${f.name}">\n${body}\n</file>`);
   });
   out.push("</scene>");
@@ -279,7 +327,7 @@ function aiInit() {
 
   $("#aiClose").onclick = aiClose;
   $("#aiBtn").onclick = () => (aiIsOpen ? aiClose() : aiOpen());
-  $("#aiClearRes").onclick = () => { $("#aiResults").innerHTML = ""; $("#aiResSec").hidden = true; };
+  $("#aiClearRes").onclick = () => aiClearCards("user");
   panel.addEventListener("click", (e) => {
     const b = e.target.closest("[data-act]");
     if (b) aiAction(b.dataset.act);
@@ -311,6 +359,7 @@ function aiOpen() {
   document.body.classList.add("ai-open");
   $("#aiBtn").classList.add("on");
   aiRenderNotice();
+  aiPcCheck();
   aiRenderSel();
   aiFillChars();
   aiPfRender();
@@ -323,23 +372,33 @@ function aiClose() {
   $("#aiBtn").classList.remove("on");
 }
 function aiRenderNotice() {
-  $("#aiModelName").textContent = AI_MODELS[aiModel()].short;
-  const box = $("#aiNotice");
-  if (aiKey) { box.innerHTML = ""; aiSourcesNotice(); return; }
-  box.innerHTML = aiKeyFormHtml("panel");
-  aiBindKeyForm(box, () => aiRenderNotice());
+  const r = aiRoute(), st = aiPc.state;
+  $("#aiModelName").textContent = "プロプラン" + (aiKey ? "＋APIキー" : "");
+  const slow = "GitHub で動くため、1回に1〜数分かかります。";
+  const [cls, head, text] = r === "gh" ? ["", "GitHub で動きます", "1回に1〜数分かかります。PC の電源は切れていてもかまいません。"]
+    : st === "on" ? ["on", "PC につながっています", "執筆中は PC を起動したままにし、「RatPark AI係」の画面を閉じないでください。"]
+      : st === "off" ? ["off", "PC につながりません", "PC を起動し、「RatPark AI係」を開いてください。" + (r === "auto" ? "それまでは " + slow : "それまで AI は動きません。")]
+        : ["", st === "checking" ? "PC を確認しています…" : "PC の状態は未確認です", "執筆中は PC を起動し、「RatPark AI係」を開いておいてください。" + (r === "auto" ? "PC が止まっているときは " + slow : "")];
+  $("#aiNotice").innerHTML = `<div class="ai-stat ${cls}"><div class="h"><i></i><b>${head}</b>${r === "gh" ? "" : `<button type="button" data-pc ${st === "checking" ? "disabled" : ""}>再確認</button>`}</div>
+    <p>${text}</p>
+    <p>${aiKey ? "選択した文章の直しは、登録した APIキーで動きます（従量課金）。" : "APIキーは登録しなくても、すべての機能が動きます。"}<a href="${AI_SETUP_URL}" target="_blank" rel="noopener">はじめての設定</a></p>
+    <p class="ai-err" id="aiMiss" hidden></p></div>`;
+  const b = $("#aiNotice [data-pc]");
+  if (b) b.onclick = () => aiPcCheck(true);
+  aiSourcesNotice();
 }
 async function aiSourcesNotice() {
-  try {
-    const src = await aiSources();
-    const miss = src.filter((s) => !s.text);
-    if (miss.length && aiKey) $("#aiNotice").innerHTML = `<div class="notice warn"><p>原稿リポジトリの ${esc(settings.base)} ブランチに見つからないファイルがあります：${miss.map((s) => `<code>${esc(s.path)}</code>`).join("、")}。そのスキルなしで動きます。</p></div>`;
-  } catch {}
+  const miss = (await aiSources().catch(() => [])).filter((s) => !s.text);
+  const el = $("#aiMiss");
+  if (!el || !miss.length) return;
+  el.hidden = false;
+  el.textContent = `原稿リポジトリの ${settings.base} に見つからないファイルがあります（${miss.map((s) => s.path).join("、")}）。その内容なしで動きます。`;
 }
 function aiKeyFormHtml(where) {
   return `<div class="notice">
-    <h3>Claude の APIキーを設定</h3>
-    <p>AI 執筆補助は Claude API を使います。<a href="https://platform.claude.com/settings/keys" target="_blank" rel="noopener">Claude Console</a> で作った APIキー（<code>sk-ant-</code> で始まる）を貼り付けてください。</p>
+    <h3>Claude の APIキー（任意）</h3>
+    <p><b>登録しなくても、すべての機能がプロプランで動きます。</b>登録すると、選択した文章の直し（言い換え・セリフ・指示）だけが速くなります。</p>
+    <p><a href="https://platform.claude.com/settings/keys" target="_blank" rel="noopener">Claude Console</a> で作った APIキー（<code>sk-ant-</code> で始まる）を貼り付けてください。</p>
     <p>利用料は Console の従量課金です（claude.ai の有料プランとは別）。キーはこの端末のブラウザにだけ保存し、Anthropic の API にだけ送ります。</p>
     <form class="tok-form" data-keyform="${where}">
       <input class="text-in" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="sk-ant-..." data-k>
@@ -375,7 +434,7 @@ function aiKeySheet() {
   sheet(aiKeyFormHtml("sheet") + `<div class="btns"><button class="btn btn-ghost" data-v="">閉じる</button>${aiKey ? `<button class="btn btn-ghost" data-v="clear">キーを削除</button>` : ""}</div>`, {
     onMount(el, close) { aiBindKeyForm(el, () => { close("ok"); if (aiIsOpen) aiRenderNotice(); }); },
   }).then((v) => {
-    if (v === "clear") { aiKey = ""; store.del("aiKey"); toast("APIキーを削除しました"); if (aiIsOpen) aiRenderNotice(); }
+    if (v === "clear") { aiKey = ""; store.del("aiKey"); toast("APIキーを削除しました。プロプランで動きます"); if (aiIsOpen) aiRenderNotice(); }
   });
 }
 
@@ -433,12 +492,15 @@ function aiCard(tag, sub) {
   const body = el.querySelector(".ai-card-b");
   const foot = el.querySelector(".ai-foot");
   const t0 = Date.now();
-  let timer = null;
+  let timer = null, label = "";
+  el._abort = (reason) => ctrl.abort(reason);
   el.querySelector("[data-x]").onclick = () => { ctrl.abort(); el.remove(); if (!$("#aiResults").children.length) $("#aiResSec").hidden = true; };
   const card = {
     id, el, body, foot, signal: ctrl.signal,
     abort() { ctrl.abort(); },
-    wait(label = "考えています") {
+    status(t) { if (t === label) return; label = t; const w = body.querySelector("[data-w]"); if (w) w.textContent = `${t}… ${Math.round((Date.now() - t0) / 1000)}秒`; },
+    wait(t = "考えています") {
+      label = t;
       body.innerHTML = `<div class="ai-wait"><span class="spinner"></span><span data-w>${esc(label)}…</span><button class="btn btn-ghost" data-stop>中止</button></div>`;
       body.querySelector("[data-stop]").onclick = () => ctrl.abort();
       clearInterval(timer);
@@ -447,15 +509,25 @@ function aiCard(tag, sub) {
     },
     done(res) {
       clearInterval(timer); aiBusy(-1);
-      if (res) foot.textContent = `${Math.round((Date.now() - t0) / 1000)}秒 · ${aiCost(res.msg.usage, res.model)}`;
+      if (res) foot.textContent = `${Math.round((Date.now() - t0) / 1000)}秒 · ${res.foot}`;
     },
-    fail(e) {
+    fail(e, withKey) {   // withKey: プロプランで失敗したときに、APIキーでやり直す関数
       clearInterval(timer); aiBusy(-1);
       body.innerHTML = `<p class="ai-err">${esc(e.message)}</p>`;
+      if (e.code === "setup" || e.code === "pc_off") body.insertAdjacentHTML("beforeend", `<a class="btn btn-ghost" href="${AI_SETUP_URL}" target="_blank" rel="noopener">はじめての設定を見る</a>`);
+      if (aiKey && withKey && ["setup", "pc_off", "plan"].includes(e.code)) {
+        body.insertAdjacentHTML("beforeend", `<button class="btn btn-ghost" data-usekey>APIキーで実行する（従量課金）</button>`);
+        body.querySelector("[data-usekey]").onclick = withKey;
+      }
       if (e.code === "key") { body.insertAdjacentHTML("beforeend", `<button class="btn btn-ghost" data-key>APIキーを設定</button>`); body.querySelector("[data-key]").onclick = aiKeySheet; }
     },
   };
   return card;
+}
+function aiClearCards(reason) {   // 処理中のものは止める。reason が leave なら、時間のかかる依頼は続けておく
+  for (const el of [...$("#aiResults").children]) el._abort(reason);
+  $("#aiResults").innerHTML = "";
+  $("#aiResSec").hidden = true;
 }
 function aiBusy(d) {
   aiRunning = Math.max(0, aiRunning + d);
@@ -502,7 +574,6 @@ const AI_CAND_RULES = `- 書式は台詞生成スキルと校正スキルのル�
 - comment には全体への補足があれば書く（なければ空文字）`;
 
 function aiAction(act) {
-  if (!aiKey) { aiOpen(); toast("先に Claude の APIキーを設定してください", true); return; }
   if (act === "para" || act === "voice" || act === "free") return aiSelAction(act);
   if (act === "proofread") return aiProofread();
   if (act === "plot2script") return aiGenerate("script");
@@ -539,7 +610,8 @@ ${instr}
 </instruction>
 - 指示にないところは変えない。話者の声（一人称・語尾・相手別の口調）は保つ。話者は ${speaker || "前後から判断"}`,
   }[act];
-  const prompt = `${aiScene({ mark: sel })}
+  const scene = aiScene({ mark: sel });
+  const prompt = `${scene}
 
 ${task}
 ${AI_CAND_RULES}
@@ -549,7 +621,10 @@ ${sel.text}
 </selection>`;
   card.wait();
   try {
-    const res = await aiCall({ prompt, schema: AI_CAND_SCHEMA, effort: "medium", maxTokens: 16000, signal: card.signal });
+    const res = await aiRun({
+      kind: "small", context: scene + "\n" + instr, who, prompt, schema: AI_CAND_SCHEMA, effort: "low", maxTokens: 16000,
+      signal: card.signal, onStatus: card.status,
+    });
     card.done(res);
     aiRenderCands(card, sel, res.parsed);
   } catch (e) { card.fail(e); }
@@ -595,7 +670,7 @@ function aiCopy(text) {
 }
 
 /* ---------- プロット ⇄ スクリプト ---------- */
-async function aiGenerate(target) {
+async function aiGenerate(target, useKey) {
   const srcName = target === "script" ? "plot.md" : "script.md";
   const dstName = target + ".md";
   const si = aiFileIndex(srcName), di = aiFileIndex(dstName);
@@ -614,15 +689,17 @@ async function aiGenerate(target) {
 - 出力は plot.md の本文だけ（キャラクター／プロットのブロック）。前置き・後書き・見出し・コードブロックは付けない
 - 台詞の本文は書かず、「誰が何をする／何を話す」という展開で、各項目に主語を明示する
 - 選択肢・分岐があれば、その構造がわかるように書く`;
-  const prompt = `${aiScene({ only: ["plot.md", "script.md"] })}
+  const scene = aiScene({ only: ["plot.md", "script.md"] });
+  const prompt = `${scene}
 
 ${task}${note ? `\n\n作者からの追加の指示：\n<instruction>\n${note}\n</instruction>` : ""}`;
   const card = aiCard(target === "script" ? "スクリプト生成" : "プロット生成", `${srcName} → ${dstName}`);
   card.wait("書いています");
   let pre = null;
   try {
-    const res = await aiCall({
-      prompt, effort: "high", maxTokens: 64000, signal: card.signal,
+    const res = await aiRun({
+      kind: target, context: scene + "\n" + note, prompt, effort: "medium", maxTokens: 64000, useKey,
+      signal: card.signal, onStatus: card.status, keep: { kind: target, folder },
       onText(snap) {
         if (!pre) {
           card.body.innerHTML = `<pre class="ai-pre"></pre><div class="ai-wait"><span class="spinner"></span>書いています…<button class="btn btn-ghost" data-stop>中止</button></div>`;
@@ -633,10 +710,12 @@ ${task}${note ? `\n\n作者からの追加の指示：\n<instruction>\n${note}\n
         pre.scrollTop = pre.scrollHeight;
       },
     });
-    card.done(res);
-    const text = res.text.replace(/^```[^\n]*\n|\n```\s*$/g, "").trim() + "\n";
-    aiRenderWhole(card, di, text, res.truncated);
-  } catch (e) { card.fail(e); }
+    aiFinishGenerate(card, di, res);
+  } catch (e) { card.fail(e, () => aiGenerate(target, true)); }
+}
+function aiFinishGenerate(card, di, res) {
+  card.done(res);
+  aiRenderWhole(card, di, res.text.replace(/^```[^\n]*\n|\n```\s*$/g, "").trim() + "\n", res.truncated);
 }
 function aiRenderWhole(card, di, text, truncated) {
   const f = files[di];
@@ -675,7 +754,7 @@ function aiRenderWhole(card, di, text, truncated) {
 }
 
 /* ---------- 校正 ---------- */
-async function aiProofread() {
+async function aiProofread(useKey) {
   const fi = aiFileIndex("script.md");
   if (fi < 0 || !files[fi].content.trim()) return toast("script.md が空です", true);
   const content = files[fi].content;
@@ -713,9 +792,26 @@ ${note ? `\n## 作者からの追加の指示\n<instruction>\n${note}\n</instruc
   const card = aiCard("校正", "script.md");
   card.wait("校正しています");
   try {
-    const res = await aiCall({ prompt, schema: AI_PF_SCHEMA, effort: "high", maxTokens: 32000, signal: card.signal });
+    const res = await aiRun({
+      kind: "proofread", context: content + "\n" + note, prompt, schema: AI_PF_SCHEMA, effort: "medium", maxTokens: 32000, useKey,
+      signal: card.signal, onStatus: card.status, keep: { kind: "proofread", folder, base: content },
+    });
     card.done(res);
     aiRenderProofread(card, fi, content, chk, res.parsed);
+  } catch (e) { card.fail(e, () => aiProofread(true)); }
+}
+// 前に頼んだまま離れた依頼（生成・校正）の結果を受け取る
+async function aiResume(job) {
+  const k = job.keep, pf = k.kind === "proofread";
+  const i = aiFileIndex(pf || k.kind === "script" ? "script.md" : "plot.md");
+  if (i < 0) return aiJobDrop(job);
+  const card = aiCard({ proofread: "校正", script: "スクリプト生成", plot: "プロット生成" }[k.kind], "前回の続き");
+  card.wait("結果を確認しています");
+  try {
+    const res = await aiPlanWait(job, { schema: pf ? AI_PF_SCHEMA : null, signal: card.signal, onStatus: card.status });
+    if (!pf) return aiFinishGenerate(card, i, res);
+    card.done(res);
+    aiRenderProofread(card, i, k.base, RatParkProofread.check(k.base), res.parsed);
   } catch (e) { card.fail(e); }
 }
 // 修正前の文字列が本文のどこにあるかを探す（行番号に近いものを選ぶ）
@@ -862,28 +958,32 @@ async function aiPfRender() {
 function aiOnFolder() {
   aiSel = null;
   aiPfState = null;
-  $("#aiResults").innerHTML = "";
-  $("#aiResSec").hidden = true;
+  aiClearCards("leave");
   $("#aiFree").value = "";
   $("#aiWholeNote").value = "";
   $("#aiSelbar").hidden = true;
+  if (folder === null) return;
+  aiJobSweep();
+  for (const j of aiJobs()) if (j.keep && j.keep.folder === folder) aiResume(j);
 }
-function aiOnLeave() { aiClose(); aiOnFolder(); }
+function aiOnLeave() { folder = null; aiClose(); aiOnFolder(); }
 function aiAfterCommit(saved) {
   // 保存したら校正履歴を取り直す
   if (saved.some((f) => f.name === "script.md")) aiPfState = null;
   if (aiIsOpen) aiPfRender();
 }
 function aiSettingsHtml() {
-  const m = aiModel();
-  return `<div class="field"><div class="lbl">AI 執筆補助<small>${aiKey ? "Claude の APIキー：設定済み" : "Claude の APIキー：未設定"}</small></div>
-      <button class="btn btn-ghost" id="sAiKey" style="height:38px;font-size:13px">${aiKey ? "キーを変更" : "キーを設定"}</button></div>
-    <div class="field"><div class="lbl">AI のモデル<small>品質と料金のバランス</small></div>
-      <select id="sAiModel">${Object.entries(AI_MODELS).map(([id, p]) => `<option value="${id}" ${id === m ? "selected" : ""}>${esc(p.short)}</option>`).join("")}</select></div>`;
+  const opts = (o, v) => Object.entries(o).map(([k, t]) => `<option value="${k}" ${k === v ? "selected" : ""}>${esc(t.label || t)}</option>`).join("");
+  return `<div class="field"><div class="lbl">AI を動かす場所<small>PC で使うときは PC を起動しておいてください</small></div><select id="sAiRoute">${opts(AI_ROUTES, aiRoute())}</select></div>
+    <div class="field"><div class="lbl">AI のモデル（プロプラン）</div><select id="sAiPlan">${opts(AI_PLAN_MODELS, aiPlanModel())}</select></div>
+    <div class="field"><div class="lbl">Claude の APIキー（任意）<small>${aiKey ? "登録済み。選択箇所の直しに使います" : "登録しなくても動きます。選択箇所の直しを速くできます"}</small></div>
+      <button class="btn btn-ghost" id="sAiKey" style="height:38px;font-size:13px">${aiKey ? "変更・削除" : "登録する"}</button></div>
+    ${aiKey ? `<div class="field"><div class="lbl">AI のモデル（APIキー）<small>選択箇所の直し</small></div><select id="sAiFast">${opts(AI_MODELS, aiModel())}</select></div>` : ""}`;
 }
 function aiSettingsBind(el) {
+  const on = (id, key) => { const s = el.querySelector(id); if (s) s.onchange = () => { settings[key] = s.value; applySettings(); if (aiIsOpen) aiRenderNotice(); }; };
+  on("#sAiRoute", "aiRoute"); on("#sAiPlan", "aiPlanModel"); on("#sAiFast", "aiFastModel");
   el.querySelector("#sAiKey").onclick = aiKeySheet;
-  el.querySelector("#sAiModel").onchange = (e) => { settings.aiModel = e.target.value; applySettings(); if (aiIsOpen) aiRenderNotice(); };
 }
 
 aiInit();

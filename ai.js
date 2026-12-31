@@ -44,8 +44,8 @@ let aiSel = null;        // 最後に選択された範囲 { fi, start, end, tex
 let aiIsOpen = false, aiRunning = 0, aiCardSeq = 0;
 let aiPfState = null;    // 校正状態 { folder, hist, histP }
 let aiPfTimer = null;
-let aiTab = "fix";       // 開いているタブ（fix：文章を直す／proof：校正／gen：生成）
-let aiFixMode = "para";  // 文章の直し方（para：言い換え／voice：セリフに／free：指示する）
+let aiTab = "fix";       // 開いているタブ（fix：個別修正／proof：全文校正／gen：スクリプト生成）
+let aiFixMode = "para";  // 文章の直し方（para：類似表現／voice：キャラ台詞変換／free：個別指示）
 let aiMoreOpen = false;  // 下の接続状態を広げているか
 let aiJumped = null;     // 「◯行目を見る」で選んだ位置。戻ってきたときに、同じ結果を出すために使う
 const aiShown = { fix: null, proof: null, gen: null };   // タブごとに、表示中の結果（なければ依頼の画面）
@@ -271,7 +271,7 @@ function aiInit() {
       <button class="icon-btn" id="aiClose" aria-label="閉じる">${icon("i-x")}</button>
     </header>
     <nav class="ai-tabs" id="aiTabs" role="tablist">
-      <button role="tab" data-tab="fix">文章を直す</button><button role="tab" data-tab="proof">校正</button><button role="tab" data-tab="gen">生成</button>
+      <button role="tab" data-tab="fix">個別修正</button><button role="tab" data-tab="proof">全文校正</button><button role="tab" data-tab="gen">スクリプト生成</button>
     </nav>
     <div class="ai-back" id="aiBack" hidden>
       <button data-back>${icon("i-back")}戻る</button><b id="aiBackT"></b><button class="del" data-del>消す</button>
@@ -281,10 +281,10 @@ function aiInit() {
         <div class="ai-sel none" id="aiSelView"></div>
         <div id="aiFixCtl" class="ai-ctl">
           <div class="seg ai-seg" id="aiFixSeg">
-            <button data-mode="para">言い換え</button><button data-mode="voice">セリフに</button><button data-mode="free">指示する</button>
+            <button data-mode="para">類似表現</button><button data-mode="voice">キャラ台詞変換</button><button data-mode="free">個別指示</button>
           </div>
           <p class="ai-help" data-for="para">意味を変えずに、言い回しの違う案を4つ出します。</p>
-          <label class="ai-field" data-for="voice"><span>だれのセリフにするか</span><select class="ai-char" id="aiChar"></select></label>
+          <label class="ai-field" data-for="voice"><span>だれの台詞にするか</span><select class="ai-char" id="aiChar"></select></label>
           <label class="ai-field" data-for="free"><span>どう直すか</span><textarea class="ai-note" id="aiFree" rows="3" placeholder="例：もっと短く／怒りをこらえている感じに"></textarea></label>
           <button class="btn btn-primary ai-go" data-act="fix">${icon("i-spark")}案を出す</button>
           <p class="ai-help">案を見て選ぶまで、本文は変わりません。</p>
@@ -336,7 +336,7 @@ function aiInit() {
   // 選択中に出る AI のボタン（入力補助の上）
   const bar = $("#aiSelbar");
   bar.innerHTML = `<span class="lbl">${icon("i-spark")}<span id="aiSelN"></span></span>
-    <button data-sel="para">言い換え</button><button data-sel="voice">セリフに直す</button><button data-sel="free">指示して直す</button>`;
+    <button data-sel="para">類似表現</button><button data-sel="voice">キャラ台詞変換</button><button data-sel="free">個別指示</button>`;
   bar.addEventListener("pointerdown", (e) => { if (e.target.closest("button")) e.preventDefault(); });
   bar.addEventListener("click", (e) => {
     const b = e.target.closest("[data-sel]");
@@ -356,7 +356,7 @@ function aiOpen(tab) {
   aiIsOpen = true;
   aiCaptureSel();
   const j = aiJumped, unseen = [...$("#aiResults").children].find((c) => c._unseen);
-  // 文章を選んで開いたら「文章を直す」を出す。その文章の結果がすでにあれば、それを出す
+  // 文章を選んで開いたら「個別修正」を出す。その文章の結果がすでにあれば、それを出す
   if (aiSel && !tab && j && j.fi === aiSel.fi && j.start === aiSel.start && j.end === aiSel.end) { /* 行を見にいって戻ってきた */ }
   else if (aiSel) {
     tab = "fix";
@@ -414,7 +414,7 @@ function aiRenderNotice() {
     <p class="ai-err" id="aiMiss" hidden></p>
     <div class="more" ${aiMoreOpen ? "" : "hidden"}>
       ${r === "gh" ? "<p>PC の電源は切れていてもかまいません。</p>" : `<p>執筆中は PC を起動し、「RatPark AI係」の画面を開いたままにしてください。${r === "auto" ? slow : "PC が止まっている間は AI は動きません。"}</p>`}
-      <p>${aiKey ? "文章の直しは、登録した APIキーで動きます（従量課金）。校正と生成はプロプランで動きます。" : "APIキーは登録しなくても、すべての機能がプロプランで動きます。"}</p>
+      <p>${aiKey ? "個別修正は、登録した APIキーで動きます（従量課金）。全文校正とスクリプト生成はプロプランで動きます。" : "APIキーは登録しなくても、すべての機能がプロプランで動きます。"}</p>
       <div class="lnk">${r === "gh" ? "" : `<button type="button" data-pc ${st === "checking" ? "disabled" : ""}>接続を確認し直す</button>`}<a href="${AI_SETUP_URL}" target="_blank" rel="noopener">はじめての設定</a></div>
     </div></div>`;
   $("#aiNotice [data-more]").onclick = () => { aiMoreOpen = !aiMoreOpen; aiRenderNotice(); };
@@ -432,7 +432,7 @@ async function aiSourcesNotice() {
 function aiKeyFormHtml(where) {
   return `<div class="notice">
     <h3>Claude の APIキー（任意）</h3>
-    <p><b>登録しなくても、すべての機能がプロプランで動きます。</b>登録すると、選択した文章の直し（言い換え・セリフ・指示）だけが速くなります。</p>
+    <p><b>登録しなくても、すべての機能がプロプランで動きます。</b>登録すると、個別修正（類似表現・キャラ台詞変換・個別指示）だけが速くなります。</p>
     <p><a href="https://platform.claude.com/settings/keys" target="_blank" rel="noopener">Claude Console</a> で作った APIキー（<code>sk-ant-</code> で始まる）を貼り付けてください。</p>
     <p>利用料は Console の従量課金です（claude.ai の有料プランとは別）。キーはこの端末のブラウザにだけ保存し、Anthropic の API にだけ送ります。</p>
     <form class="tok-form" data-keyform="${where}">
@@ -490,7 +490,7 @@ function aiOnSelChange() {
 function aiSelbarUpdate() {
   const has = document.activeElement === ed && ed.selectionEnd > ed.selectionStart && mode === "write";
   $("#aiSelbar").hidden = !has;
-  if (has) $("#aiSelN").textContent = `選択 ${countChars(ed.value.slice(ed.selectionStart, ed.selectionEnd)).toLocaleString()}字`;
+  if (has) $("#aiSelN").textContent = `${countChars(ed.value.slice(ed.selectionStart, ed.selectionEnd)).toLocaleString()}字`;
 }
 function aiRenderSel() {
   const v = $("#aiSelView");
@@ -498,7 +498,7 @@ function aiRenderSel() {
   $("#aiFixCtl").hidden = !ok;
   if (!ok) {
     aiSel = null; v.className = "ai-sel none";
-    v.innerHTML = `<b>直したい文章を、本文で選んでください</b>選ぶと、言い換え・セリフに直す・指示して直す、の3つを使えます。`;
+    v.innerHTML = `<b>直したい文章を、本文で選んでください</b>選ぶと、類似表現・キャラ台詞変換・個別指示の3つを使えます。`;
   } else {
     v.className = "ai-sel";
     v.innerHTML = `<small>選んだ文章（${esc(files[aiSel.fi].name)}・${countChars(aiSel.text).toLocaleString()}字）</small>${esc(aiSel.text.length > 400 ? aiSel.text.slice(0, 400) + "…" : aiSel.text)}`;
@@ -666,7 +666,7 @@ async function aiSelAction(act) {
   const who = act === "voice" ? ($("#aiChar").value || speaker) : "";
   if (act === "voice" && !who) { aiSetFixMode("voice"); $("#aiChar").focus(); return toast("キャラクターを選んでください", true); }
   const head = sel.text.replace(/\s+/g, " ").slice(0, 40);
-  const tag = { para: "言い換え", voice: `${who}のセリフに`, free: "指示して直す" }[act];
+  const tag = { para: "類似表現", voice: `キャラ台詞変換（${who}）`, free: "個別指示" }[act];
   const card = aiCard("fix", tag, act === "free" ? instr.replace(/\s+/g, " ").slice(0, 40) : head);
   card.el._texts = [sel.text];
   const task = {
@@ -875,7 +875,7 @@ ${note ? `\n## 作者からの追加の指示\n<instruction>\n${note}\n</instruc
 - シートでの手作業が必要なもの（W1・W2・W6 など md 上で直さないもの）は items に入れず、summary に書く
 - 直す必要がなければ items は空にする
 - summary には、全体の所見とシート作業を2〜4文で書く`;
-  const card = aiCard("proof", "校正", "script.md");
+  const card = aiCard("proof", "全文校正", "script.md");
   card.wait("校正しています");
   try {
     const res = await aiRun({
@@ -891,7 +891,7 @@ async function aiResume(job) {
   const k = job.keep, pf = k.kind === "proofread";
   const i = aiFileIndex(pf || k.kind === "script" ? "script.md" : "plot.md");
   if (i < 0) return aiJobDrop(job);
-  const card = aiCard(pf ? "proof" : "gen", { proofread: "校正", script: "スクリプト生成", plot: "プロット生成" }[k.kind], "前回の続き", { show: false });
+  const card = aiCard(pf ? "proof" : "gen", { proofread: "全文校正", script: "スクリプト生成", plot: "プロット生成" }[k.kind], "前回の続き", { show: false });
   card.wait("結果を確認しています");
   try {
     const res = await aiPlanWait(job, { schema: pf ? AI_PF_SCHEMA : null, signal: card.signal, onStatus: card.status });
@@ -1070,9 +1070,9 @@ function aiSettingsHtml() {
   const opts = (o, v) => Object.entries(o).map(([k, t]) => `<option value="${k}" ${k === v ? "selected" : ""}>${esc(t.label || t)}</option>`).join("");
   return `<div class="field"><div class="lbl">AI を動かす場所<small>PC で使うときは PC を起動しておいてください</small></div><select id="sAiRoute">${opts(AI_ROUTES, aiRoute())}</select></div>
     <div class="field"><div class="lbl">AI のモデル（プロプラン）</div><select id="sAiPlan">${opts(AI_PLAN_MODELS, aiPlanModel())}</select></div>
-    <div class="field"><div class="lbl">Claude の APIキー（任意）<small>${aiKey ? "登録済み。選択箇所の直しに使います" : "登録しなくても動きます。選択箇所の直しを速くできます"}</small></div>
+    <div class="field"><div class="lbl">Claude の APIキー（任意）<small>${aiKey ? "登録済み。個別修正に使います" : "登録しなくても動きます。個別修正を速くできます"}</small></div>
       <button class="btn btn-ghost" id="sAiKey" style="height:38px;font-size:13px">${aiKey ? "変更・削除" : "登録する"}</button></div>
-    ${aiKey ? `<div class="field"><div class="lbl">AI のモデル（APIキー）<small>選択箇所の直し</small></div><select id="sAiFast">${opts(AI_MODELS, aiModel())}</select></div>` : ""}`;
+    ${aiKey ? `<div class="field"><div class="lbl">AI のモデル（APIキー）<small>個別修正</small></div><select id="sAiFast">${opts(AI_MODELS, aiModel())}</select></div>` : ""}`;
 }
 function aiSettingsBind(el) {
   const on = (id, key) => { const s = el.querySelector(id); if (s) s.onchange = () => { settings[key] = s.value; applySettings(); if (aiIsOpen) aiRenderNotice(); }; };

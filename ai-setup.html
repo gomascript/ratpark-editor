@@ -34,7 +34,20 @@ PC で「RatPark AI係」の画面を開いている間は、PC が AI を動か
 <p>設定は次の2つです。<b>まず「1. PC で動かす」だけで使い始められます。</b>PC を切っているときにも使いたくなったら「2」も設定してください。</p>
 
 <h2>1. PC で動かす（おすすめ）</h2>
-<h3>最初に1回だけ</h3>
+<h3>PC の Claude に任せる（Windows）</h3>
+<p>PC の Claude アプリで「Code」を開き、原稿のフォルダを選んで、次の文をそのまま送ります。必要なものの導入、起動、自動起動の登録まで進めてくれます。</p>
+<div class="cmd"><code>RatPark執筆エディタの「AI係」を、この Windows PC で動くようにしてください。
+
+1. Node.js 18 以上と、単独で動く Claude Code（claude コマンド）があるか確かめ、なければ公式の方法で入れる（Node.js は winget の OpenJS.NodeJS.LTS、Claude Code は irm https://claude.ai/install.ps1 | iex）
+2. https://gomascript.github.io/ratpark-editor/worker/ratpark-ai.mjs を $HOME\ratpark-ai.mjs に保存し、中身を読んで問題がないか確かめる
+3. node "$HOME\ratpark-ai.mjs" --check を実行する。Claude のログインが必要なら claude を新しいウィンドウで開き、ブラウザでのログインだけ私に頼む。GitHub のログインが見つからないときも同じように、ログイン画面を出して私に頼む。トークンやパスワードをチャットに書かせないこと
+4. --check がすべて OK になったら、node "$HOME\ratpark-ai.mjs" --install で自動起動を登録し、スタートアップフォルダの RatPark-AI.cmd を実行して今すぐ起動する
+5. うまくいかないときは原因を調べて直し、ratpark-ai.mjs を変えた場合は変えた所を教える
+6. 最後に、できたこととできなかったことを短く報告する</code></div>
+<p>途中でログイン画面が出たら、プロプランを契約しているアカウントでログインしてください。終わると、<b>次からは PC の電源を入れて Windows にログインするだけ</b>で「AI係」が最小化された状態で起動します。</p>
+<p class="muted">自動起動をやめるときは、PowerShell で <code>node "$HOME\ratpark-ai.mjs" --uninstall</code> を実行します。</p>
+
+<h3>自分で設定する場合</h3>
 <ol>
   <li><a href="https://nodejs.org/ja/download" target="_blank" rel="noopener">Node.js</a> の LTS 版を PC に入れます。</li>
   <li>Claude Code を入れます（入っていれば飛ばす）。Windows は PowerShell、Mac はターミナルで実行します。
@@ -45,11 +58,11 @@ PC で「RatPark AI係」の画面を開いている間は、PC が AI を動か
   <li>「AI係」を PC に保存して起動します。
     <p class="os">Windows</p><div class="cmd"><code>irm https://gomascript.github.io/ratpark-editor/worker/ratpark-ai.mjs -OutFile "$HOME\ratpark-ai.mjs"; node "$HOME\ratpark-ai.mjs"</code></div>
     <p class="os">Mac</p><div class="cmd"><code>curl -fsSL https://gomascript.github.io/ratpark-editor/worker/ratpark-ai.mjs -o ~/ratpark-ai.mjs &amp;&amp; node ~/ratpark-ai.mjs</code></div></li>
-  <li>リポジトリを聞かれたらそのまま Enter、トークンを聞かれたら、アプリに入れているものと同じ GitHub のトークンを貼り付けて Enter を押します。
+  <li>PC で git などが GitHub にログイン済みなら、トークンは聞かれません。聞かれたら、アプリに入れているものと同じ GitHub のトークンを貼り付けて Enter を押します。
     <p class="muted">トークンが手元にないときは、<a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">新しく作れます</a>（対象は原稿リポジトリだけ、権限は Contents の Read and write）。今のトークンはそのまま使えます。</p></li>
   <li>「RatPark AI係を起動しました」と出たら完了です。アプリの AI パネルが「PC につながっています」に変わります。</li>
 </ol>
-<h3>書くときに毎回</h3>
+<h3>書くときに毎回（自動起動を登録していない場合）</h3>
 <p>PC を起動して、次を実行します。画面は開いたままにしてください。</p>
 <p class="os">Windows</p><div class="cmd"><code>node "$HOME\ratpark-ai.mjs"</code></div>
 <p class="os">Mac</p><div class="cmd"><code>node ~/ratpark-ai.mjs</code></div>

@@ -4,6 +4,8 @@
  * アプリが GitHub に置いた依頼を受け取り、この機械の Claude Code（ログイン中のプラン）で処理して、
  * 結果を GitHub に返す。2通りの動かし方がある。
  *   PC      : node ratpark-ai.mjs              … 起動している間、ai-pc/〜 の依頼を待ち続ける
+ *             node ratpark-ai.mjs --check      … 動かせる状態かを確かめて終わる
+ *             node ratpark-ai.mjs --install    … Windows にログインしたとき、自動で起動するようにする（--uninstall でやめる）
  *   GitHub  : node ratpark-ai.mjs --job ブランチ … ai-gh/〜 の依頼を1件だけ処理する（GitHub Actions から呼ぶ）
  *
  * 依頼と結果は、依頼ごとの一時ブランチの .ai-job/ に置く。アプリが受け取ったらブランチごと消す。
@@ -11,10 +13,12 @@
  * 必要なもの: Node.js 18 以上、Claude Code。ほかのパッケージは使わない。
  */
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync, chmodSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync, chmodSync, rmSync, existsSync, copyFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
+import { fileURLToPath } from "node:url";
 
 const API = process.env.GITHUB_API_URL || "https://api.github.com";
 const CONFIG = join(homedir(), ".ratpark-ai.json");
@@ -24,6 +28,7 @@ const POLL_MS = 3000;
 const STALE_MS = 3 * 60 * 1000;     // これより古い依頼は、アプリがもう待っていないので処理しない
 const RUN_LIMIT_MS = 14 * 60 * 1000;
 const MAX_PARALLEL = 2;
+const LOCK_PORT = 47831;            // 二重に起動しないための目印（この PC の中だけで使う）
 const MODELS = ["sonnet", "opus", "haiku"];
 const EFFORTS = ["low", "medium", "high"];
 const WIN = process.platform === "win32";
@@ -85,15 +90,21 @@ function killTree(child) {
   else child.kill("SIGTERM");
 }
 function startClaude(args, opts) {
-  // Windows では claude が .cmd のことがあるので cmd.exe を通す。引数はこのファイルで決めた固定の文字だけ
+  // 公式インストーラーの置き場所にあれば、PATH が通っていなくても使う
+  const local = join(homedir(), ".local", "bin", WIN ? "claude.exe" : "claude");
+  if (existsSync(local)) return spawn(local, args, opts);
   if (!WIN) return spawn("claude", args, opts);
+  // Windows で npm から入れると claude は .cmd なので cmd.exe を通す。引数はこのファイルで決めた固定の文字だけ
   const line = ["claude", ...args.map((a) => (/^[\w./:=-]+$/.test(a) ? a : `"${a}"`))].join(" ");
   return spawn(line, { ...opts, shell: true });
 }
 function runClaude(job, onChild) {
   return new Promise((resolve) => {
     const cwd = mkdtempSync(join(tmpdir(), "ratpark-ai-"));
-    const env = { ...process.env, CLAUDE_CODE_MAX_OUTPUT_TOKENS: "64000" };
+    // ほかの Claude Code の中から起動されても、その設定を引き継がない（単独で動くかどうかを正しく確かめるため）
+    const keep = ["CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_GIT_BASH_PATH"];
+    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^CLAUDE/i.test(k) || keep.includes(k.toUpperCase())));
+    env.CLAUDE_CODE_MAX_OUTPUT_TOKENS = "64000";
     // API キーが環境にあると従量課金になるので外し、必ずログイン中のプランで動かす
     delete env.ANTHROPIC_API_KEY; delete env.ANTHROPIC_AUTH_TOKEN; delete env.GITHUB_TOKEN;
     const args = ["-p", "--output-format", "json", "--model", job.model, "--effort", job.effort,
@@ -181,26 +192,68 @@ async function runOnce(branch) {
 }
 
 /* ---------- PC ---------- */
+function run(cmd, args, input = "") {   // 出力を返す。失敗したら空文字
+  return new Promise((resolve) => {
+    let out = "";
+    const c = spawn(cmd, args, { stdio: ["pipe", "pipe", "ignore"], windowsHide: true, timeout: 15000, env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never" } });
+    c.stdout.on("data", (d) => { out += d; });
+    c.stdin.on("error", () => {});
+    c.on("error", () => resolve("")); c.on("close", (code) => resolve(code === 0 ? out.trim() : ""));
+    c.stdin.end(input);
+  });
+}
+async function canUse(t) {   // 原稿リポジトリに書き込めるトークンか
+  token = t;
+  try { return !!((await gh("GET", "")).data.permissions || {}).push; }
+  catch (e) { if (!e.status) throw new Error("GitHub に接続できません。インターネット接続を確認してください"); return false; }
+}
 async function setup() {
   let c = {};
   try { c = JSON.parse(readFileSync(CONFIG, "utf8")); } catch {}
   if (process.argv.includes("--reset")) c = {};
-  if (!c.repo || !c.token) {
-    const rl = createInterface({ input: process.stdin, output: process.stdout });
-    console.log("はじめての設定です。\n");
-    const r = (await rl.question(`原稿のリポジトリ（そのまま Enter で ${DEFAULT_REPO}）: `)).trim() || DEFAULT_REPO;
-    const t = (await rl.question("GitHub のトークン（アプリで使っているもの）を貼り付けて Enter: ")).trim();
-    rl.close();
-    c = { repo: r, token: t };
-  }
-  repo = c.repo; token = c.token;
-  try { await gh("GET", ""); }
-  catch (e) {
-    if (!e.status) throw new Error("GitHub に接続できません。インターネット接続を確認してください");
-    throw new Error(`GitHub に接続できません（${e.message}）。トークンを確かめ、「node ratpark-ai.mjs --reset」でやり直してください`);
-  }
-  writeFileSync(CONFIG, JSON.stringify(c), { mode: 0o600 });
+  repo = c.repo || DEFAULT_REPO;
+  if (c.token && await canUse(c.token)) return "保存したトークン";
+  // この PC の git や gh が GitHub にログイン済みなら、それを借りる（保存はしない）
+  const viaGh = await run("gh", ["auth", "token"]);
+  if (viaGh && await canUse(viaGh)) return "gh のログイン";
+  const cred = (await run("git", ["credential", "fill"], "protocol=https\nhost=github.com\n\n")).match(/^password=(.+)$/m);
+  if (cred && await canUse(cred[1].trim())) return "git のログイン";
+  if (!process.stdin.isTTY) throw new Error(`${repo} に書き込める GitHub のログインが見つかりません。この PC で git か gh を GitHub にログインさせるか、端末から直接起動してトークンを入れてください`);
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  const t = (await rl.question("GitHub のトークン（アプリで使っているもの）を貼り付けて Enter: ")).trim();
+  rl.close();
+  if (!(await canUse(t))) throw new Error(`このトークンでは ${repo} に書き込めません。対象のリポジトリと、Contents の Read and write 権限を確かめてください`);
+  writeFileSync(CONFIG, JSON.stringify({ repo, token: t }), { mode: 0o600 });
   try { chmodSync(CONFIG, 0o600); } catch {}
+  return "入力したトークン";
+}
+// 二重に起動すると、同じ依頼を2回処理して利用枠を無駄にする
+function lockOnce() {
+  return new Promise((resolve, reject) => {
+    const s = createServer((c) => c.end());
+    s.on("error", (e) => (e.code === "EADDRINUSE" ? reject(new Error("RatPark AI係はすでに起動しています")) : resolve()));
+    s.listen(LOCK_PORT, "127.0.0.1", () => { s.unref(); resolve(); });
+  });
+}
+async function check() {
+  const v = await checkClaude();
+  if (!v) throw new Error("NG: Claude Code が見つかりません");
+  console.log(`OK: Claude Code ${v}`);
+  console.log(`OK: GitHub（${await setup()}で ${repo} に書き込めます）`);
+  const r = await runClaude({ prompt: "「了解」とだけ返してください。", model: "haiku", effort: "low" }, () => {});
+  if (!r.ok) throw new Error(`NG: Claude を動かせません（${r.code}: ${r.message}）`);
+  console.log("OK: Claude が応答しました。準備はできています");
+}
+const HOME_COPY = join(homedir(), "ratpark-ai.mjs");
+const STARTUP = join(process.env.APPDATA || "", "Microsoft", "Windows", "Start Menu", "Programs", "Startup", "RatPark-AI.cmd");
+function install(on) {
+  if (!WIN) throw new Error("自動起動の登録は Windows だけに対応しています");
+  if (!on) { rmSync(STARTUP, { force: true }); return console.log("自動起動をやめました"); }
+  const me = fileURLToPath(import.meta.url);
+  if (me.toLowerCase() !== HOME_COPY.toLowerCase()) copyFileSync(me, HOME_COPY);
+  // 日本語のユーザー名でも文字化けしないように、パスは環境変数で書く
+  writeFileSync(STARTUP, '@echo off\r\nstart "RatPark AI" /min node "%USERPROFILE%\\ratpark-ai.mjs"\r\n', "ascii");
+  console.log(`自動起動を登録しました：${STARTUP}`);
 }
 function checkClaude() {
   return new Promise((resolve) => {
@@ -210,9 +263,14 @@ function checkClaude() {
   });
 }
 async function watchPc() {
+  await lockOnce();
   const v = await checkClaude();
   if (!v) throw new Error("Claude Code が見つかりません。インストールしてから、もう一度起動してください");
-  await setup();
+  // 自動起動の直後は、まだインターネットにつながっていないことがある
+  for (let i = 0; ; i++) {
+    try { await setup(); break; }
+    catch (e) { if (i >= 20 || !/接続できません/.test(e.message)) throw e; if (!i) log("インターネット接続を待っています…"); await sleep(15000); }
+  }
   console.log(`\nRatPark AI係を起動しました（${repo} / Claude Code ${v}）`);
   console.log("執筆中は、この画面を開いたままにしてください。PC がスリープすると止まります。");
   console.log("終わるときは、この画面を閉じるか Ctrl + C を押してください。\n");
@@ -247,8 +305,14 @@ async function watchPc() {
   }
 }
 
+const has = (a) => process.argv.includes(a);
 const i = process.argv.indexOf("--job");
-(i > 0 ? runOnce(process.argv[i + 1] || "") : watchPc()).then(
+(i > 0 ? runOnce(process.argv[i + 1] || "") : has("--check") ? check()
+  : has("--install") || has("--uninstall") ? Promise.resolve().then(() => install(has("--install"))) : watchPc()).then(
   () => process.exit(0),
-  (e) => { console.error("\n" + e.message); process.exit(1); },
+  async (e) => {
+    console.error("\n" + e.message);
+    if (WIN && process.stdin.isTTY && !has("--check") && !/すでに起動/.test(e.message)) await sleep(60000);   // 自動起動の画面が、理由を読む前に消えないように
+    process.exit(1);
+  },
 );

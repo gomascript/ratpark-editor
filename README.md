@@ -17,7 +17,7 @@
 ## AI 執筆補助
 
 - **APIキーは登録しなくても、すべての機能が動きます。** 契約中の Claude プロプランで動きます。
-- **執筆中は PC を起動し、「AI係」（`node ratpark-ai.mjs`）を開いたままにしてください。** PC が止まっているときは GitHub Actions で動くため、1回に1〜数分かかります。設定の手順は `ai-setup.html` にあります。
+- **執筆中は PC を起動し、「AI係」（`node ratpark-ai.mjs`）を開いたままにしてください。** Windows では `--install` で自動起動を登録できます。PC が止まっているときは GitHub Actions で動くため、1回に1〜数分かかります。設定の手順は `ai-setup.html` にあります。
 - 動かし方は次の順に決まります。
   1. APIキーを登録していて、選択箇所の直し（言い換え・セリフ・指示）のとき … Claude API を直接呼ぶ（速い。従量課金）
   2. PC の AI係が動いているとき … PC の Claude Code

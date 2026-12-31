@@ -13,6 +13,8 @@ git push origin main
 
 ## プロプラン対応だけを戻す（APIキー専用の版にする）
 
-コミット「AI 執筆補助をプロプランで動くようにする」だけを `git revert` で打ち消します。
+コミット「AI 執筆補助をプロプランで動くようにする」と「AI係の設定を PC の Claude に任せられるようにする」を、新しい順に `git revert` で打ち消します。
 
 原稿リポジトリの `.github/workflows/ratpark-ai.yml` は、残しておいても動きません（消してもかまいません）。
+
+PC の自動起動をやめるには、PC で `node "$HOME\ratpark-ai.mjs" --uninstall` を実行します。

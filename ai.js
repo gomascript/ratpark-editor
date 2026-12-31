@@ -108,6 +108,7 @@ async function aiSystem(kind, text, who) {
     small: { "ratpark-scriptgen": aiPick(sg, ["ボイスプロファイル", "関係性別の口調", "作家としての品質原則", "出力フォーマット"]) },
     script: { "ratpark-scriptgen": sg, "ratpark-proofread": aiPick(pf, ["自動修正するもの", "ト書きの書き方", "取り込み時に起きること"]) },
     plot: { "ratpark-plotgen": get("ratpark-plotgen") },
+    tidy: { "ratpark-plotgen": get("ratpark-plotgen") },
     proofread: { "ratpark-scriptgen": aiPick(sg, ["ボイスプロファイル", "関係性別の口調"]), "ratpark-proofread": aiOmit(pf, ["findings.json", "校正レポート"]) },
   }[kind];
   const parts = [AI_PREAMBLE];
@@ -268,6 +269,7 @@ function aiInit() {
     <header class="ai-head">
       <span class="ai-mark">${icon("i-spark")}</span>
       <div class="ai-title">AI執筆補助</div>
+      <span class="ai-model" id="aiModelName"></span>
       <button class="icon-btn" id="aiClose" aria-label="閉じる">${icon("i-x")}</button>
     </header>
     <nav class="ai-tabs" id="aiTabs" role="tablist">
@@ -300,9 +302,10 @@ function aiInit() {
       </section>
       <section class="ai-form" data-form="gen">
         <label class="ai-field"><span>追加の指示（任意）</span><textarea class="ai-note" id="aiGenNote" rows="2" placeholder="例：全体で2000字くらいに"></textarea></label>
+        <button class="ai-act" data-act="tidy">${icon("i-pen")}<span class="t">殴り書き → プロット<small>plot.md の殴り書きを、プロットの書式に整える</small></span>${icon("i-chev")}</button>
         <button class="ai-act" data-act="plot2script">${icon("i-doc")}<span class="t">プロット → スクリプト<small>plot.md をもとに script.md を書く</small></span>${icon("i-chev")}</button>
         <button class="ai-act" data-act="script2plot">${icon("i-doc")}<span class="t">スクリプト → プロット<small>script.md から plot.md を起こす</small></span>${icon("i-chev")}</button>
-        <p class="ai-help">できた文章を見てから、置き換えるか末尾に足すかを選べます。</p>
+        <p class="ai-help">できた文章を見て選ぶまで、本文は変わりません。</p>
         <div class="ai-recent" data-recent="gen"></div>
       </section>
       <div id="aiResults"></div>
@@ -386,7 +389,12 @@ function aiGo(tab) {
   document.querySelectorAll("#aiPanel [data-form]").forEach((f) => { f.hidden = !!card || f.dataset.form !== tab; });
   for (const el of $("#aiResults").children) el.hidden = el !== card;
   $("#aiBody").scrollTop = 0;
+  aiRenderModel();
   aiRecent();
+}
+// いまのタブで使うモデル
+function aiRenderModel() {
+  $("#aiModelName").textContent = aiKey && aiTab === "fix" ? `${AI_MODELS[aiModel()].short}（APIキー）` : aiPlanName(aiPlanModel());
 }
 function aiSetFixMode(m, focus) {
   aiFixMode = m;
@@ -417,6 +425,7 @@ function aiRenderNotice() {
       <p>${aiKey ? "個別修正は、登録した APIキーで動きます（従量課金）。全文校正とスクリプト生成はプロプランで動きます。" : "APIキーは登録しなくても、すべての機能がプロプランで動きます。"}</p>
       <div class="lnk">${r === "gh" ? "" : `<button type="button" data-pc ${st === "checking" ? "disabled" : ""}>接続を確認し直す</button>`}<a href="${AI_SETUP_URL}" target="_blank" rel="noopener">はじめての設定</a></div>
     </div></div>`;
+  aiRenderModel();
   $("#aiNotice [data-more]").onclick = () => { aiMoreOpen = !aiMoreOpen; aiRenderNotice(); };
   const b = $("#aiNotice [data-pc]");
   if (b) b.onclick = () => aiPcCheck(true);
@@ -652,6 +661,7 @@ const AI_CAND_RULES = `- 書式は台詞生成スキルと校正スキルのル�
 function aiAction(act) {
   if (act === "para" || act === "voice" || act === "free") return aiSelAction(act);
   if (act === "proofread") return aiProofread();
+  if (act === "tidy") return aiTidy();
   if (act === "plot2script") return aiGenerate("script");
   if (act === "script2plot") return aiGenerate("plot");
 }
@@ -754,6 +764,51 @@ function aiCopy(text) {
   (navigator.clipboard ? navigator.clipboard.writeText(text) : Promise.reject()).then(() => toast("コピーしました"), () => toast("コピーできませんでした", true));
 }
 
+/* ---------- 殴り書き → プロット ---------- */
+const AI_TIDY_SCHEMA = {
+  type: "object",
+  properties: { plot: { type: "string" }, checks: { type: "array", items: { type: "string" } } },
+  required: ["plot", "checks"],
+  additionalProperties: false,
+};
+async function aiTidy(useKey) {
+  const di = aiFileIndex("plot.md");
+  if (di < 0) return toast("このフォルダには plot.md がありません", true);
+  const base = files[di].content;
+  if (!base.trim()) return toast("plot.md が空です。先に plot のタブへ、思いつくまま書いてください", true);
+  const note = $("#aiGenNote").value.trim();
+  const who = aiFileIndex("script.md") < 0 ? [] : speakers();
+  const scene = aiScene({ only: ["plot.md"] });
+  const prompt = `${scene}
+
+# 依頼：殴り書きをプロットの書式に整える
+上の plot.md は、作者が思いつくまま書いた下書きです。プロット生成スキル（ratpark-plotgen）の出力フォーマットと「plot.md ファイルへの保存ルール」に従って、plot.md の全文を書き直してください。
+- 下書きに書かれている出来事・発言・設定・心情・選択肢は、一つも落とさずに入れる
+- 下書きに書かれていない出来事・理由・心情・結末は足さない。話をふくらませない
+- してよいのは、主語を補う、人物名をフルネームにする、誤字と表記をそろえる、1項目1行に分ける、補足を字下げする、時系列・因果の順に並べる、の6つ
+- 店名・役名・造語など作品固有の言葉は、用語集${who.length ? "と、この話の台本の話者名（" + who.join("、") + "）" : ""}の表記に合わせる。そこにない言葉は、誤字に見えても直さず下書きのまま使い、checks に書く
+- 人物名は「、」で区切り、項目の終わりは「。」にする（既存の plot.md に合わせる）
+- 発言は「誰が何を話す」の形にする。作者がそのまま使いたそうな具体的な言い回しは、項目の中に「」で残す
+- すでに書式どおりの行は、直すところがなければそのまま残す
+${note ? `\n作者からの追加の指示：\n<instruction>\n${note}\n</instruction>\n` : ""}
+## 返し方
+- plot には、plot.md の本文だけを入れる（「キャラクター：」から始める。見出しや注記は入れない）
+- checks には、作者に確かめてほしい所を1件ずつ、40字くらいまでの短い文で入れる（だれの行動か決めきれなかった所、二通りに読める所、順番を入れ替えた所など）。はっきりした誤字を直しただけのものは書かない。推測で埋めず、plot には下書きの言葉に近い形で入れておく。なければ空にする`;
+  const card = aiCard("gen", "殴り書きの整形", "plot.md");
+  card.wait("整えています");
+  try {
+    const res = await aiRun({
+      kind: "tidy", context: scene + "\n" + note, prompt, schema: AI_TIDY_SCHEMA, effort: "medium", maxTokens: 32000, useKey,
+      signal: card.signal, onStatus: card.status, keep: { kind: "tidy", folder, base },
+    });
+    aiFinishTidy(card, di, base, res);
+  } catch (e) { card.fail(e, () => aiTidy(true)); }
+}
+function aiFinishTidy(card, di, base, res) {
+  card.done(res);
+  aiRenderWhole(card, di, res.parsed.plot.trim() + "\n", res.truncated, { base, checks: res.parsed.checks });
+}
+
 /* ---------- プロット ⇄ スクリプト ---------- */
 async function aiGenerate(target, useKey) {
   const srcName = target === "script" ? "plot.md" : "script.md";
@@ -802,17 +857,20 @@ function aiFinishGenerate(card, di, res) {
   card.done(res);
   aiRenderWhole(card, di, res.text.replace(/^```[^\n]*\n|\n```\s*$/g, "").trim() + "\n", res.truncated);
 }
-function aiRenderWhole(card, di, text, truncated) {
+// base があるとき（殴り書きの整形）は、元の文章も見られるようにし、置き換えだけを出す
+function aiRenderWhole(card, di, text, truncated, { base = null, checks = [] } = {}) {
   const f = files[di];
   const chk = f.name === "script.md" ? RatParkProofread.check(text) : null;
   const errs = chk ? chk.issues.filter((i) => i.level === "ERROR").length : 0;
   const warns = chk ? chk.issues.length - errs : 0;
   const has = f.content.trim().length > 0;
   card.body.innerHTML = `<p class="ai-meta"><span>${countChars(text).toLocaleString()}字${chk ? ` · 機械チェック ERROR ${errs} · WARN ${warns}` : ""}${truncated ? ` · <b class="ai-err">長すぎて途中で切れています</b>` : ""}</span><button data-c>コピー</button></p>
-    <pre class="ai-pre">${esc(text)}</pre>
+    ${checks.length ? `<details class="ai-checks"><summary>確認してほしい所（${checks.length}件）</summary><ul>${checks.map((c) => `<li>${esc(c)}</li>`).join("")}</ul></details>` : ""}
+    ${base === null ? "" : "<h4>修正後</h4>"}<pre class="ai-pre">${esc(text)}</pre>
+    ${base === null ? "" : `<h4>修正前</h4><pre class="ai-pre ai-before">${esc(base.trim())}</pre>`}
     <div class="cand-btns ai-bar">
       <button class="btn btn-primary" data-r>${icon("i-check")}${has ? `${esc(f.name)} を置き換え` : `${esc(f.name)} に入れる`}</button>
-      ${has ? `<button class="btn btn-ghost" data-a>末尾に追加</button>` : ""}
+      ${has && base === null ? `<button class="btn btn-ghost" data-a>末尾に追加</button>` : ""}
     </div>`;
   card.body.querySelector("[data-c]").onclick = () => aiCopy(text);
   const apply = async (how) => {
@@ -820,6 +878,7 @@ function aiRenderWhole(card, di, text, truncated) {
     if (how === "replace" && cur.content.trim()) {
       const v = await sheet(`<div class="dlg-ico">${icon("i-alert")}</div><h2>${esc(cur.name)} を置き換えますか？</h2>
         <p>いまの内容（${countChars(cur.content).toLocaleString()}字）を、AI が書いた内容に置き換えます。保存するまでは GitHub には反映されず、エディタの「元に戻す」で戻せます。</p>
+        ${base !== null && cur.content !== base ? `<p class="ai-err">整形を頼んだあとに ${esc(cur.name)} が書き換わっています。置き換えると、そのあとに書いた分は消えます。</p>` : ""}
         <div class="btns"><button class="btn btn-ghost" data-v="">キャンセル</button><button class="btn btn-primary" data-v="ok">置き換える</button></div>`);
       if (v !== "ok") return;
     }
@@ -888,13 +947,14 @@ ${note ? `\n## 作者からの追加の指示\n<instruction>\n${note}\n</instruc
 }
 // 前に頼んだまま離れた依頼（生成・校正）の結果を受け取る
 async function aiResume(job) {
-  const k = job.keep, pf = k.kind === "proofread";
+  const k = job.keep, pf = k.kind === "proofread", tidy = k.kind === "tidy";
   const i = aiFileIndex(pf || k.kind === "script" ? "script.md" : "plot.md");
   if (i < 0) return aiJobDrop(job);
-  const card = aiCard(pf ? "proof" : "gen", { proofread: "全文校正", script: "スクリプト生成", plot: "プロット生成" }[k.kind], "前回の続き", { show: false });
+  const card = aiCard(pf ? "proof" : "gen", { proofread: "全文校正", script: "スクリプト生成", plot: "プロット生成", tidy: "殴り書きの整形" }[k.kind], "前回の続き", { show: false });
   card.wait("結果を確認しています");
   try {
-    const res = await aiPlanWait(job, { schema: pf ? AI_PF_SCHEMA : null, signal: card.signal, onStatus: card.status });
+    const res = await aiPlanWait(job, { schema: pf ? AI_PF_SCHEMA : tidy ? AI_TIDY_SCHEMA : null, signal: card.signal, onStatus: card.status });
+    if (tidy) return aiFinishTidy(card, i, k.base, res);
     if (!pf) return aiFinishGenerate(card, i, res);
     card.done(res);
     aiRenderProofread(card, i, k.base, RatParkProofread.check(k.base), res.parsed);
@@ -1067,9 +1127,9 @@ function aiAfterCommit(saved) {
   if (aiIsOpen) aiPfRender();
 }
 function aiSettingsHtml() {
-  const opts = (o, v) => Object.entries(o).map(([k, t]) => `<option value="${k}" ${k === v ? "selected" : ""}>${esc(t.label || t)}</option>`).join("");
+  const opts = (o, v) => Object.entries(o).map(([k, t]) => `<option value="${k}" ${k === v ? "selected" : ""}>${esc(t.note ? `${aiPlanName(k)}（${t.note}）` : t.label || t)}</option>`).join("");
   return `<div class="field"><div class="lbl">AI を動かす場所<small>PC で使うときは PC を起動しておいてください</small></div><select id="sAiRoute">${opts(AI_ROUTES, aiRoute())}</select></div>
-    <div class="field"><div class="lbl">AI のモデル（プロプラン）</div><select id="sAiPlan">${opts(AI_PLAN_MODELS, aiPlanModel())}</select></div>
+    <div class="field"><div class="lbl">AI のモデル（プロプラン）<small>Opus は利用枠を多く使います</small></div><select id="sAiPlan">${opts(AI_PLAN_MODELS, aiPlanModel())}</select></div>
     <div class="field"><div class="lbl">Claude の APIキー（任意）<small>${aiKey ? "登録済み。個別修正に使います" : "登録しなくても動きます。個別修正を速くできます"}</small></div>
       <button class="btn btn-ghost" id="sAiKey" style="height:38px;font-size:13px">${aiKey ? "変更・削除" : "登録する"}</button></div>
     ${aiKey ? `<div class="field"><div class="lbl">AI のモデル（APIキー）<small>個別修正</small></div><select id="sAiFast">${opts(AI_MODELS, aiModel())}</select></div>` : ""}`;

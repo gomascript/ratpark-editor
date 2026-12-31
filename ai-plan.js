@@ -8,13 +8,22 @@
  */
 const AI_SETUP_URL = "ai-setup.html";
 const AI_ROUTES = { auto: "自動（PC → GitHub）", pc: "PC だけ", gh: "GitHub だけ" };
-const AI_PLAN_MODELS = { sonnet: "Sonnet（標準）", opus: "Opus（利用枠を多く使う）", haiku: "Haiku（利用枠を節約）" };
+// Claude Code には系列名だけを渡す（その時点の最新版が動く）。name は初めて使うまでの表示用で、使ったあとは実際に動いた版を出す
+const AI_PLAN_MODELS = {
+  sonnet: { name: "Sonnet 5.6", note: "標準" },
+  opus: { name: "Opus 5.6", note: "高品質" },
+  haiku: { name: "Haiku 5.5", note: "節約" },
+};
+const aiPlanName = (k) => store.get("aiSeen", {})[k] || AI_PLAN_MODELS[k].name;
 const AI_POLL_MS = 2500;
 const AI_PC_TRIES = 5;                    // この回数見に行っても PC が受け取らなければ、動いていないとみなす
 const AI_PC_FRESH_MS = 2 * 60 * 1000;     // PC の接続確認の結果を使い回す時間
 const AI_PLAN_LIMIT_MS = 17 * 60 * 1000;
 const AI_JOB_KEEP_MS = 24 * 60 * 60 * 1000;
 
+const AI_PC_PARALLEL = 2;                 // PC の AI係が同時に処理する件数（worker の MAX_PARALLEL と同じ）
+const AI_PC_RENEW_MS = 2 * 60 * 1000;     // これより長く順番を待ったら、依頼を出し直す（AI係は3分より古い依頼を処理しない）
+const aiPcBusy = new Set();               // いま PC が処理している依頼
 let aiPc = { state: "unknown", at: 0 };   // unknown / checking / on / off
 const aiRoute = () => (AI_ROUTES[settings.aiRoute] ? settings.aiRoute : "auto");
 const aiPlanModel = () => (AI_PLAN_MODELS[settings.aiPlanModel] ? settings.aiPlanModel : "sonnet");
@@ -46,6 +55,13 @@ async function aiJobBranch(route, sha) {
   const branch = `ai-${route}/${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
   await api("POST", "/git/refs", { ref: "refs/heads/" + branch, sha });
   return branch;
+}
+async function aiJobRenew(job) {   // 同じ中身のまま、日時の新しい依頼に差し替える
+  const c = await api("GET", `/git/commits/${job.sha}`), old = job.branch;
+  job.sha = (await api("POST", "/git/commits", { message: c.message, tree: c.tree.sha, parents: c.parents.map((p) => p.sha) })).sha;
+  job.branch = await aiJobBranch("pc", job.sha); job.t = Date.now();
+  aiJobSave(job);
+  aiJobDelete(old);
 }
 const aiJobDelete = (branch) => api("DELETE", `/git/refs/heads/${encPath(branch)}`).catch(() => {});
 async function aiJobFiles(branch) {   // 置かれているファイル名。ブランチがなければ null
@@ -83,14 +99,14 @@ ${JSON.stringify(schema)}
     onStatus(route === "pc" ? "PC に頼んでいます" : "GitHub に頼んでいます");
     const sha = await aiJobCommit({ type: "run", prompt: full, model: aiPlanModel(), effort }, mode !== "pc");
     if (signal.aborted) throw aiAbortFail(signal);
-    job = { id: sha, sha, route, branch: await aiJobBranch(route, sha), t: Date.now(), keep };
+    job = { id: sha, sha, route, branch: await aiJobBranch(route, sha), t: Date.now(), keep, model: aiPlanModel() };
   } catch (e) { throw aiPlanError(e); }
   aiJobSave(job);
   return aiPlanWait(job, { schema, signal, onStatus });
 }
 async function aiPlanWait(job, { schema, signal, onStatus = () => {} }) {
-  let running = false, tries = 0, gone = 0, offline = 0;
-  const say = () => onStatus(job.route === "pc" ? (running ? "PC で処理しています" : "PC に頼んでいます")
+  let running = false, queued = false, tries = 0, gone = 0, offline = 0;
+  const say = () => onStatus(job.route === "pc" ? (running ? "PC で処理しています" : queued ? "PC が前の依頼を処理中です。順番を待っています" : "PC に頼んでいます")
     : (running ? "GitHub で処理しています" : "GitHub で準備しています（1〜数分かかります）"));
   try {
     for (;;) {
@@ -107,7 +123,11 @@ async function aiPlanWait(job, { schema, signal, onStatus = () => {} }) {
       else {
         gone = 0;
         if (names.has("result.json")) return aiPlanResult(await aiJobResult(job.branch), job, schema);
-        if (names.has("status.json")) { running = true; if (job.route === "pc") aiPcSet("on"); }
+        if (names.has("status.json")) { running = true; if (job.route === "pc") { aiPcBusy.add(job.id); if (aiPc.state === "on") aiPc.at = Date.now(); else aiPcSet("on"); } }
+        else if (job.route === "pc" && aiPcBusy.size >= AI_PC_PARALLEL) {   // PC は動いていて、手がふさがっているだけ
+          tries = 0; queued = true;
+          if (Date.now() - job.t > AI_PC_RENEW_MS) await aiJobRenew(job);
+        }
         else if (job.route === "pc" && ++tries >= AI_PC_TRIES) {
           aiPcSet("off");
           if (aiRoute() === "pc") throw new AiFail("PC が応答しません。PC を起動し、「RatPark AI係」を開いてから、もう一度実行してください", "pc_off");
@@ -125,7 +145,7 @@ async function aiPlanWait(job, { schema, signal, onStatus = () => {} }) {
     if (e.code === "leave" && job.keep) throw e;   // 画面を離れただけなら、依頼は残しておく
     aiJobDrop(job);
     throw aiPlanError(e);
-  }
+  } finally { aiPcBusy.delete(job.id); }
 }
 function aiPlanResult(r, job, schema) {
   const pc = job.route === "pc";
@@ -143,12 +163,17 @@ function aiPlanResult(r, job, schema) {
   const text = String(r.text || "");
   return {
     text, parsed: schema ? aiParseJson(text, schema) : null, truncated: r.stop === "max_tokens",
-    foot: `プロプラン（${pc ? "PC" : "GitHub"}・${aiPlanName(r)}）`,
+    foot: `プロプラン（${pc ? "PC" : "GitHub"}・${aiUsedModel(r, job.model)}）`,
   };
 }
-function aiPlanName(r) {
-  const m = ((r.models || [])[0] || "").match(/claude-(\w+)-(\d+)-(\d+)/);
-  return m ? `${m[1][0].toUpperCase()}${m[1].slice(1)} ${m[2]}.${m[3]}` : "Claude";
+// 実際に動いたモデルの名前（例：Opus 5.6）。次からの表示にも使うので覚えておく
+function aiUsedModel(r, want) {
+  const ids = r.models || [];
+  const m = (ids.find((x) => x.includes(want)) || ids[0] || "").match(/claude-([a-z]+)-(\d+)(?:-(\d{1,2})(?!\d))?/);
+  if (!m) return "Claude";
+  const name = `${m[1][0].toUpperCase()}${m[1].slice(1)} ${m[2]}${m[3] ? "." + m[3] : ""}`;
+  if (AI_PLAN_MODELS[m[1]]) { store.set("aiSeen", { ...store.get("aiSeen", {}), [m[1]]: name }); if (aiIsOpen) aiRenderModel(); }
+  return name;
 }
 // 返ってきた文章から JSON を取り出し、必要な項目がそろっているかを確かめる
 function aiParseJson(text, schema) {
@@ -172,6 +197,7 @@ function aiPlanError(e) {
 function aiPcSet(state) { aiPc = { state, at: Date.now() }; if (aiIsOpen) aiRenderNotice(); }
 async function aiPcCheck(force) {
   if (aiRoute() === "gh" || aiPc.state === "checking") return;
+  if (aiPcBusy.size) return aiPcSet("on");   // いま処理しているなら、確かめるまでもない
   if (!force && aiPc.state !== "unknown" && Date.now() - aiPc.at < AI_PC_FRESH_MS) return;
   aiPcSet("checking");
   let branch = null, on = false;

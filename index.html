@@ -205,7 +205,8 @@ body.kb .quick { padding-right: 6px; }
 .ai-head { display: flex; align-items: center; gap: 10px; padding: calc(4px + var(--safe-t)) 6px 4px 14px; min-height: 48px; }
 .ai-mark { width: 26px; height: 26px; border-radius: 8px; background: var(--accent); color: var(--on-accent); display: grid; place-items: center; flex: none; }
 .ai-mark svg.i { width: 16px; height: 16px; }
-.ai-title { flex: 1; font-weight: 700; font-size: 15px; }
+.ai-title { flex: 1; font-weight: 700; font-size: 15px; white-space: nowrap; }
+.ai-model { font-size: 12px; color: var(--muted); background: var(--surface-2); border-radius: 999px; padding: 3px 10px; white-space: nowrap; }
 .ai-tabs { display: flex; padding: 0 8px; border-bottom: 1px solid var(--line); }
 .ai-tabs button { flex: 1; height: 42px; font-size: 14px; color: var(--muted); border-bottom: 2.5px solid transparent; margin-bottom: -1px; }
 .ai-tabs button.on { color: var(--accent-ink); font-weight: 700; border-bottom-color: var(--accent); }
@@ -321,6 +322,10 @@ body.kb .quick { padding-right: 6px; }
 .ai-bar .btn { height: 42px; }
 .ai-bar .btn-primary { flex: 1; }
 .ai-pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-family: var(--editor-font); font-size: 14px; line-height: 1.75; }
+.ai-checks { background: var(--warn-soft); color: var(--warn-ink); border-radius: 10px; padding: 10px 12px; font-size: 13px; line-height: 1.6; }
+.ai-checks summary { font-weight: 700; cursor: pointer; }
+.ai-checks ul { margin: 4px 0 0; padding-left: 1.3em; }
+.ai-pre.ai-before { background: var(--surface-2); color: var(--muted); max-height: none; }
 .pf-list { display: flex; flex-direction: column; gap: 10px; }
 .pf-item { display: flex; flex-direction: column; gap: 6px; border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px 12px; }
 .pf-item.lost { opacity: .6; }
@@ -1387,7 +1392,7 @@ renderRecent();
 boot();
 </script>
 <script src="proofread.js?v=1"></script>
-<script src="ai-plan.js?v=2"></script>
-<script src="ai.js?v=4"></script>
+<script src="ai-plan.js?v=3"></script>
+<script src="ai.js?v=5"></script>
 </body>
 </html>

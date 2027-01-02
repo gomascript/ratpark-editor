@@ -11,9 +11,15 @@ git revert --no-edit 96aa44b..HEAD
 git push origin main
 ```
 
+## 「相談」タブを入れる前に戻す
+
+```
+git revert --no-edit e274194..HEAD
+```
+
 ## サイドバーをタブ分けする前に戻す
 
-プロプラン対応は残ります。タブ分け、名前の変更、殴り書きの整形がなくなります。
+プロプラン対応は残ります。タブ分け、名前の変更、殴り書きの整形、相談がなくなります。
 
 ```
 git revert --no-edit 537bb82..HEAD

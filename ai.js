@@ -44,7 +44,7 @@ let aiSel = null;        // 最後に選択された範囲 { fi, start, end, tex
 let aiIsOpen = false, aiRunning = 0, aiCardSeq = 0;
 let aiPfState = null;    // 校正状態 { folder, hist, histP }
 let aiPfTimer = null;
-let aiTab = "fix";       // 開いているタブ（fix：個別修正／proof：全文校正／gen：スクリプト生成）
+let aiTab = "fix";       // 開いているタブ（fix：個別修正／proof：全文校正／gen：スクリプト生成／chat：相談）
 let aiFixMode = "para";  // 文章の直し方（para：類似表現／voice：キャラ台詞変換／free：個別指示）
 let aiMoreOpen = false;  // 下の接続状態を広げているか
 let aiJumped = null;     // 「◯行目を見る」で選んだ位置。戻ってきたときに、同じ結果を出すために使う
@@ -109,9 +109,13 @@ async function aiSystem(kind, text, who) {
     script: { "ratpark-scriptgen": sg, "ratpark-proofread": aiPick(pf, ["自動修正するもの", "ト書きの書き方", "取り込み時に起きること"]) },
     plot: { "ratpark-plotgen": get("ratpark-plotgen") },
     tidy: { "ratpark-plotgen": get("ratpark-plotgen") },
+    chat: {
+      "ratpark-scriptgen": kind === "chat" ? aiPick(sg, ["ボイスプロファイル", "作家としての品質原則", "出力フォーマット"]) : "",
+      "ratpark-plotgen": kind === "chat" ? aiPick(get("ratpark-plotgen"), ["出力フォーマット", "キャラクター名の解決"]) : "",
+    },
     proofread: { "ratpark-scriptgen": aiPick(sg, ["ボイスプロファイル", "関係性別の口調"]), "ratpark-proofread": aiOmit(pf, ["findings.json", "校正レポート"]) },
   }[kind];
-  const parts = [AI_PREAMBLE];
+  const parts = [kind === "chat" ? AI_CHAT_PREAMBLE : AI_PREAMBLE];
   for (const [name, t] of Object.entries(skills)) if (t) parts.push(`<skill name="${name}">\n${t}\n</skill>`);
   const g = get("用語集");
   if (g) parts.push(`<glossary>\n${aiSlimGlossary(g, text)}\n</glossary>`);
@@ -273,7 +277,7 @@ function aiInit() {
       <button class="icon-btn" id="aiClose" aria-label="閉じる">${icon("i-x")}</button>
     </header>
     <nav class="ai-tabs" id="aiTabs" role="tablist">
-      <button role="tab" data-tab="fix">個別修正</button><button role="tab" data-tab="proof">全文校正</button><button role="tab" data-tab="gen">スクリプト生成</button>
+      <button role="tab" data-tab="fix">個別修正</button><button role="tab" data-tab="proof">全文校正</button><button role="tab" data-tab="gen">スクリプト生成</button><button role="tab" data-tab="chat">相談</button>
     </nav>
     <div class="ai-back" id="aiBack" hidden>
       <button data-back>${icon("i-back")}戻る</button><b id="aiBackT"></b><button class="del" data-del>消す</button>
@@ -309,7 +313,9 @@ function aiInit() {
         <div class="ai-recent" data-recent="gen"></div>
       </section>
       <div id="aiResults"></div>
+      ${AI_CHAT_VIEW}
     </div>
+    ${AI_CHAT_BAR}
     <footer id="aiNotice"></footer>`;
   document.body.appendChild(panel);
   const scrim = document.createElement("div");
@@ -335,6 +341,8 @@ function aiInit() {
     const b = e.target.closest("[data-act]");
     if (b) aiAction(b.dataset.act === "fix" ? aiFixMode : b.dataset.act);
   });
+
+  aiChatInit();
 
   // 選択中に出る AI のボタン（入力補助の上）
   const bar = $("#aiSelbar");
@@ -366,6 +374,7 @@ function aiOpen(tab) {
     const c = aiShown.fix;
     if (c && c._texts && !c._texts.includes(aiSel.text)) aiShown.fix = null;
   } else if (unseen) { tab = unseen._tab; aiShown[tab] = unseen; }   // 閉じている間に出た結果
+  else if (!tab && aiChat.unseen) tab = "chat";
   $("#aiPanel").hidden = false;
   $("#aiScrim").hidden = false;
   document.body.classList.add("ai-open");
@@ -389,6 +398,8 @@ function aiGo(tab) {
   document.querySelectorAll("#aiPanel [data-form]").forEach((f) => { f.hidden = !!card || f.dataset.form !== tab; });
   for (const el of $("#aiResults").children) el.hidden = el !== card;
   $("#aiBody").scrollTop = 0;
+  $("#aiChatBar").hidden = tab !== "chat";
+  if (tab === "chat" && aiIsOpen) aiChatShow();
   aiRenderModel();
   aiRecent();
 }
@@ -422,7 +433,7 @@ function aiRenderNotice() {
     <p class="ai-err" id="aiMiss" hidden></p>
     <div class="more" ${aiMoreOpen ? "" : "hidden"}>
       ${r === "gh" ? "<p>PC の電源は切れていてもかまいません。</p>" : `<p>執筆中は PC を起動し、「RatPark AI係」の画面を開いたままにしてください。${r === "auto" ? slow : "PC が止まっている間は AI は動きません。"}</p>`}
-      <p>${aiKey ? "個別修正は、登録した APIキーで動きます（従量課金）。全文校正とスクリプト生成はプロプランで動きます。" : "APIキーは登録しなくても、すべての機能がプロプランで動きます。"}</p>
+      <p>${aiKey ? "個別修正は、登録した APIキーで動きます（従量課金）。全文校正・スクリプト生成・相談はプロプランで動きます。" : "APIキーは登録しなくても、すべての機能がプロプランで動きます。"}</p>
       <div class="lnk">${r === "gh" ? "" : `<button type="button" data-pc ${st === "checking" ? "disabled" : ""}>接続を確認し直す</button>`}<a href="${AI_SETUP_URL}" target="_blank" rel="noopener">はじめての設定</a></div>
     </div></div>`;
   aiRenderModel();
@@ -513,6 +524,7 @@ function aiRenderSel() {
     v.innerHTML = `<small>選んだ文章（${esc(files[aiSel.fi].name)}・${countChars(aiSel.text).toLocaleString()}字）</small>${esc(aiSel.text.length > 400 ? aiSel.text.slice(0, 400) + "…" : aiSel.text)}`;
   }
   aiFillChars();
+  aiChatBarUpdate();
 }
 async function aiFillChars() {
   const sel = $("#aiChar");
@@ -610,8 +622,9 @@ function aiRecent() {
   }
   document.querySelectorAll("#aiTabs [data-tab]").forEach((b) => {
     const mine = cards.filter((c) => c._tab === b.dataset.tab);
-    b.classList.toggle("busy", mine.some((c) => c._state === "busy"));
-    b.classList.toggle("new", mine.some((c) => c._unseen));
+    const chat = b.dataset.tab === "chat";
+    b.classList.toggle("busy", chat ? aiChat.busy : mine.some((c) => c._state === "busy"));
+    b.classList.toggle("new", chat ? aiChat.unseen : mine.some((c) => c._unseen));
   });
 }
 function aiBusy(d) {
@@ -1116,9 +1129,10 @@ function aiOnFolder() {
   aiClearCards("leave");
   $("#aiFree").value = $("#aiPfNote").value = $("#aiGenNote").value = "";
   $("#aiSelbar").hidden = true;
+  aiChatFolder(folder);
   if (folder === null) return;
   aiJobSweep();
-  for (const j of aiJobs()) if (j.keep && j.keep.folder === folder) aiResume(j);
+  for (const j of aiJobs()) if (j.keep && j.keep.folder === folder) (j.keep.kind === "chat" ? aiChatWork({ job: j }) : aiResume(j));
 }
 function aiOnLeave() { folder = null; aiClose(); aiOnFolder(); }
 function aiAfterCommit(saved) {
